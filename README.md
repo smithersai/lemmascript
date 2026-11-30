@@ -173,3 +173,7 @@ For the full surface, see [SPEC.md](SPEC.md).
 | [**.def.lean**](examples/majority.def.lean) | Yes | Velvet method definitions |
 | [**.proof.lean**](examples/majority.proof.lean) | No | `prove_correct` with proof tactics |
 
+
+## Smithers compatibility branch
+
+See [the Smithers patch inventory](SMITHERS.md) for the pinned compiler, regression fixtures, and verification commands.

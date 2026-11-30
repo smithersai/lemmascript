@@ -32,11 +32,14 @@
  *
  * State is explicit (§6.1): a `CondCtx` (type declarations + optChain
  * binder counter) threads through the walk; no module-level state.
+ *
+ * @since 0.1.0
  */
 
 import type { TModule, TFunction, TStmt, TExpr } from "./typedir.js";
 import { isTerminatorKind } from "./typedir.js";
 import { builtinSpec } from "./builtins.js";
+import { declOfTy } from "./typedecls.js";
 import {
   type CondCtx, type PresentFact, type NoneDetector,
   presentFact, leadingPresent, leadingIsArray, flattenOr, noneDetector,
@@ -48,9 +51,24 @@ import {
 
 // ── Walkers ──────────────────────────────────────────────────
 
+/** Conjunctions another rule narrows as a whole: an implication's premise (ruleImplOptional), an `if`, `while` or
+ *  ternary condition, an expression statement (the statement rules and ruleConditionalAndOptional), and every
+ *  conjunction inside a longer chain. ruleAndOptional rewrites only the root of a chain in none of those places. */
+const narrowedElsewhere = new WeakSet<TExpr>();
+function markWhole(e: TExpr): void {
+  narrowedElsewhere.add(e);
+  if (e.kind === "binop" && e.op === "&&") { markWhole(e.left); markWhole(e.right); }
+}
+
 function walkExpr(e: TExpr, ctx: CondCtx): TExpr {
+  if (e.kind === "binop" && e.op === "==>") markWhole(e.left);
+  if (e.kind === "conditional") markWhole(e.cond);
+  if (e.kind === "binop" && e.op === "&&") { markWhole(e.left); markWhole(e.right); }
+  const premise = narrowedElsewhere.has(e);
+  const absent = ruleOrOptional(e, ctx);
+  if (absent) return absent;
   const r = recurseExpr(e, ctx);
-  return ruleNullish(r, ctx) ?? ruleNullishIndex(r) ?? ruleOptChainIndex(r) ?? ruleOptChain(r, ctx) ?? ruleImplOptional(r, ctx) ?? ruleImplArrayIsArray(r, ctx) ?? ruleConditionalArrayIsArray(r, ctx) ?? ruleConditionalAndArrayIsArray(r, ctx) ?? ruleConditionalAndOptional(r, ctx) ?? ruleConditionalOptionalSimple(r, ctx) ?? ruleConditionalInMap(r, ctx) ?? ruleConditionalOptionalTruthy(r, ctx) ?? r;
+  return ruleNullish(r, ctx) ?? ruleNullishIndex(r) ?? ruleOptChainIndex(r) ?? ruleOptChain(r, ctx) ?? ruleImplOptional(r, ctx) ?? (premise ? null : ruleAndOptional(r, ctx)) ?? ruleImplArrayIsArray(r, ctx) ?? ruleConditionalArrayIsArray(r, ctx) ?? ruleConditionalAndArrayIsArray(r, ctx) ?? ruleConditionalAndOptional(r, ctx) ?? ruleConditionalOrAbsent(r, ctx) ?? ruleConditionalOptionalSimple(r, ctx) ?? ruleConditionalInMap(r, ctx) ?? ruleConditionalOptionalTruthy(r, ctx) ?? r;
 }
 
 function recurseExpr(e: TExpr, ctx: CondCtx): TExpr {
@@ -76,7 +94,10 @@ function recurseExpr(e: TExpr, ctx: CondCtx): TExpr {
     case "nullish": return { ...e, left: re(e.left), right: re(e.right) };
     case "forall": return { ...e, body: re(e.body) };
     case "exists": return { ...e, body: re(e.body) };
-    case "someMatch": return { ...e, someBody: re(e.someBody), noneBody: re(e.noneBody) };
+    // The scrutinee too: a spread merge's scrutinee reads the override, which may be a call with `??` in its
+    // arguments (`{ ...model, ...visit(model.last ?? "") }`, fixtures/update-returns/spread.ts).
+    case "someMatch": return { ...e, scrutinee: re(e.scrutinee), someBody: re(e.someBody), noneBody: re(e.noneBody) };
+    case "let": return { ...e, value: re(e.value), body: re(e.body) };
     case "tagMatch": return { ...e, scrutinee: re(e.scrutinee),
       cases: e.cases.map(c => ({ ...c, body: re(c.body) })),
       fallthrough: e.fallthrough ? re(e.fallthrough) : null };
@@ -84,6 +105,8 @@ function recurseExpr(e: TExpr, ctx: CondCtx): TExpr {
 }
 
 function walkStmt(s: TStmt, ctx: CondCtx): TStmt {
+  if (s.kind === "if" || s.kind === "while") markWhole(s.cond);
+  if (s.kind === "expr") markWhole(s.expr);
   // Recurse into children first, then try rules at this node.
   const r = recurseStmt(s, ctx);
   // Optional narrowing fires before Array.isArray narrowing: in a chain like
@@ -150,7 +173,7 @@ function recurseStmt(s: TStmt, ctx: CondCtx): TStmt {
       body: rs(s.body) };
     case "ghostLet": return { ...s, init: re(s.init) };
     case "ghostAssign": return { ...s, value: re(s.value) };
-    case "assert": return { ...s, expr: re(s.expr) };
+    case "assert": return { ...s, expr: re(s.expr), ...(s.witness ? { witness: re(s.witness) } : {}) };
     case "someMatch": return { ...s, someBody: rs(s.someBody), noneBody: rs(s.noneBody) };
     case "tagMatch": return { ...s, scrutinee: re(s.scrutinee),
       cases: s.cases.map(c => ({ ...c, body: rs(c.body) })),
@@ -283,9 +306,16 @@ function ruleConditionalOptionalSimple(e: TExpr, ctx: CondCtx): TExpr | null {
  *  suffices in the premise). */
 function ruleImplOptional(e: TExpr, ctx: CondCtx): TExpr | null {
   if (e.kind !== "binop" || e.op !== "==>") return null;
+  // Preserve left-to-right guard scope: `(tag && optional !== undefined) ==> B` is
+  // `tag ==> (optional !== undefined ==> B)`. Hoisting the optional match outside `tag`
+  // would read a variant-only field before establishing its constructor. Ordinary boolean
+  // guards need no optional rewrite; keep their existing clause form and mutation selectors.
+  const extracted = leadingPresent(e.left);
+  if (e.left.kind === "binop" && e.left.op === "&&" && extracted) {
+    return walkExpr({ ...e, left: e.left.left, right: { ...e, left: e.left.right } }, ctx);
+  }
   let check: PresentFact;
   let restCond: TExpr | null = null;
-  const extracted = leadingPresent(e.left);
   if (extracted) {
     check = extracted.check;
     restCond = extracted.restCond;
@@ -308,13 +338,106 @@ function ruleImplOptional(e: TExpr, ctx: CondCtx): TExpr | null {
   };
 }
 
+/** Whether `e` holds a match or coalescing on `scrutinee` itself. */
+function matchesOn(e: unknown, scrutinee: TExpr): boolean {
+  if (e === null || typeof e !== "object") return false;
+  const node = e as { kind?: string; scrutinee?: TExpr; left?: TExpr };
+  if (node.kind === "someMatch" && node.scrutinee && exprEqual(node.scrutinee, scrutinee)) return true;
+  if (node.kind === "nullish" && node.left && exprEqual(node.left, scrutinee)) return true;
+  return Object.entries(e).some(([key, value]) => key !== "ty" && (Array.isArray(value) ? value.some(v => matchesOn(v, scrutinee)) : matchesOn(value, scrutinee)));
+}
+
+/** Driver (expression): `path !== undefined && rest` — presence fact on the left of a boolean conjunction. The right
+ *  operand runs only when the left holds, so it reads the narrowed value.
+ *  → `someMatch path { Some(_p_val) => rest, None => false }`. Boolean only: a value-returning `a && b` is unchanged. */
+function ruleAndOptional(e: TExpr, ctx: CondCtx): TExpr | null {
+  if (e.kind !== "binop" || e.op !== "&&" || e.ty.kind !== "bool") return null;
+  let check: PresentFact;
+  let restCond: TExpr | null = null;
+  const extracted = leadingPresent(e.left);
+  if (extracted) {
+    check = extracted.check;
+    restCond = extracted.restCond;
+  } else {
+    const c = presentFact(e.left);
+    if (!c || c.negated) return null;
+    check = c;
+  }
+  const innerBody: TExpr = restCond
+    ? { kind: "binop", op: "&&", left: restCond, right: e.right, ty: { kind: "bool" } }
+    : e.right;
+  // A right side that already matches on the checked value (`x != undefined && (x ?? d) == d`, rewritten bottom-up)
+  // keeps its own match: binding `x` here would leave that match over a value that is no longer an Option.
+  if (matchesOn(innerBody, check.scrutinee)) return null;
+  check = bindPresentFact(check, ctx);
+  return {
+    kind: "someMatch",
+    scrutinee: check.scrutinee, binderTy: check.innerTy,
+    binder: check.binder,
+    someBody: walkExpr(innerBody, ctx),
+    noneBody: { kind: "bool", value: false, ty: { kind: "bool" } },
+    ty: { kind: "bool" },
+  };
+}
+
+const COMPARISONS = new Set(["<", "<=", ">", ">=", "===", "!==", "==", "!="]);
+
+/** Whether `e` reads `path` where only its inner value will do. A direct comparison with the optional
+ *  (`x < opt`, `opt === k`) is not such a read: the emitter already compares an Option (mirroring the operator
+ *  when the optional is on the right), and that shape is kept. */
+function mentions(e: unknown, path: TExpr): boolean {
+  if (e === null || typeof e !== "object") return false;
+  const node = e as { kind?: string; op?: string; left?: TExpr; right?: TExpr };
+  if (typeof node.kind === "string" && exprEqual(e as TExpr, path)) return true;
+  if (node.kind === "binop" && COMPARISONS.has(node.op ?? "") && node.left && node.right) {
+    if (exprEqual(node.left, path)) return mentions(node.right, path);
+    if (exprEqual(node.right, path)) return mentions(node.left, path);
+  }
+  return Object.entries(e).some(([key, value]) => key !== "ty" && (Array.isArray(value) ? value.some(v => mentions(v, path)) : mentions(value, path)));
+}
+
+/** Driver (expression): `path === undefined || rest` — absence fact on the left of a boolean disjunction. The right
+ *  operand runs only when the value is present, so it reads the narrowed value, as TypeScript narrows it.
+ *  → `someMatch path { Some(_p_val) => rest, None => true }`. A longer chain `a === undefined || b === undefined || P`
+ *  nests one match per leading absence fact. Runs before the children are walked, so the chain is still whole.
+ *  Fires only when `rest` reads the checked value: a disjunction that never reads it keeps its emitted shape.
+ *  Boolean only; the truthiness form `!x || rest` is left alone (a present falsy value would take the None arm). */
+function ruleOrOptional(e: TExpr, ctx: CondCtx): TExpr | null {
+  if (e.kind !== "binop" || e.op !== "||" || e.ty.kind !== "bool") return null;
+  const [first, ...others] = flattenOr(e);
+  if (first === undefined || others.length === 0) return null;
+  const fact = presentFact(first);
+  if (!fact || !fact.negated || fact.truthiness) return null;
+  const rest = others.reduce((left, right): TExpr => ({ kind: "binop", op: "||", left, right, ty: { kind: "bool" } }));
+  if (!mentions(rest, fact.scrutinee) || matchesOn(rest, fact.scrutinee)) return null;
+  const check = bindPresentFact(fact, ctx);
+  return {
+    kind: "someMatch",
+    scrutinee: check.scrutinee, binderTy: check.innerTy,
+    binder: check.binder,
+    someBody: walkExpr(rest, ctx),
+    noneBody: { kind: "bool", value: true, ty: { kind: "bool" } },
+    ty: { kind: "bool" },
+  };
+}
+
 /** Driver (expression): `left ?? right` — nullish coalescing.
  *  → `someMatch left { Some(_v) => _v, None => right }`.
  *  Single-evaluation: scrutinee may be any expression. Presence-only
  *  semantics (`??` tests null/undefined, not falsiness) — no falsy gate. */
 function ruleNullish(e: TExpr, ctx: CondCtx): TExpr | null {
   if (e.kind !== "nullish") return null;
-  if (e.left.ty.kind !== "optional") return null;
+  if (e.left.ty.kind !== "optional") {
+    // Resolve can already unwrap a path under a presence guard. Its fallback is then unreachable.
+    // An array index still needs ruleNullishIndex's bounds check, even when TS omitted undefined from its type.
+    if (e.left.kind === "index") return null;
+    const ty = e.left.ty;
+    const decl = declOfTy(ctx.decls, ty);
+    const knownPresent = ty.kind === "user"
+      ? decl?.kind === "record" || decl?.kind === "string-union" || decl?.kind === "discriminated-union"
+      : ty.kind !== "unknown" && ty.kind !== "void";
+    return knownPresent ? e.left : null;
+  }
   const innerTy = e.left.ty.inner;
   const binder = freshOcBinder(ctx);
   return {
@@ -522,12 +645,29 @@ function containsMethodCall(e: TExpr): boolean {
     case "optChain": return containsMethodCall(e.obj);
     case "nullish": return containsMethodCall(e.left) || containsMethodCall(e.right);
     case "forall": case "exists": return containsMethodCall(e.body);
+    case "let": return containsMethodCall(e.value) || containsMethodCall(e.body);
     case "someMatch": return containsMethodCall(e.scrutinee) ||
       containsMethodCall(e.someBody) || containsMethodCall(e.noneBody);
     case "tagMatch": return containsMethodCall(e.scrutinee) ||
       e.cases.some(c => containsMethodCall(c.body)) ||
       (e.fallthrough ? containsMethodCall(e.fallthrough) : false);
   }
+}
+
+/** Driver (expression): `x === undefined || rest ? a : b` — an absence fact leading an `||` guard, the mirror of
+ *  `ruleConditionalAndOptional`.
+ *  → `someMatch x { Some(_x_val) => if rest then a else b, None => a }` (fixtures/update-shapes, `closed`). */
+function ruleConditionalOrAbsent(e: TExpr, ctx: CondCtx): TExpr | null {
+  if (e.kind !== "conditional") return null;
+  const disjuncts = (c: TExpr): TExpr[] => c.kind === "binop" && c.op === "||" ? [...disjuncts(c.left), ...disjuncts(c.right)] : [c];
+  const parts = disjuncts(e.cond);
+  if (parts.length < 2) return null;
+  const check = presentFact(parts[0]!);
+  if (!check || !check.negated) return null;
+  const restCond = parts.slice(2).reduce<TExpr>((left, right) => ({ kind: "binop", op: "||", left, right, ty: { kind: "bool" } }), parts[1]!);
+  if (containsMethodCall(restCond)) return null;
+  const innerCond: TExpr = { kind: "conditional", cond: restCond, then: e.then, else: e.else, ty: e.ty };
+  return presentMatchExpr(check, walkExpr(innerCond, ctx), e.then, e.ty, ctx);
 }
 
 /** Driver (expression): `x !== undefined && rest ? a : b` — presence fact in
@@ -726,11 +866,25 @@ function narrowFunction(fn: TFunction, ctx: CondCtx): TFunction {
   };
 }
 
+/**
+ * Turn typed control conditions into structural narrowing.
+ *
+ * @since 0.1.0
+ * @category utilities
+ */
 export function narrowModule(mod: TModule): TModule {
   const ctx: CondCtx = { decls: mod.typeDecls, oc: { n: 0 } };
+  // An imported function's contracts are emitted too (as an axiom), so they need the same rewrites as local ones:
+  // a `??` in one would otherwise reach transform unnarrowed.
+  const specCtx: CondCtx = { decls: ctx.decls, oc: ctx.oc };
   return {
     ...mod,
-    constants: mod.constants.map(c => ({ ...c, value: walkExpr(c.value, ctx) })),
+    externs: mod.externs.map(ext => ({
+      ...ext,
+      requires: ext.requires.map(e => walkExpr(e, specCtx)),
+      ensures: ext.ensures.map(e => walkExpr(e, specCtx)),
+    })),
+    constants: mod.constants.map(c => ({ ...c, value: c.value === null ? null : walkExpr(c.value, ctx) })),
     functions: mod.functions.map(fn => narrowFunction(fn, ctx)),
     classes: mod.classes.map(cls => ({
       ...cls,

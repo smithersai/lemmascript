@@ -3,6 +3,8 @@
  *
  * Produced by the resolve pass. Consumed by the transform.
  * Still TS-shaped (not Lean-shaped).
+ *
+ * @since 0.1.0
  */
 
 // Type-only: erased at runtime, so the builtins ↔ typedir reference cycle
@@ -14,6 +16,12 @@ import type { BuiltinId } from "./builtins.js";
 // `big` marks an int/nat that originated from a TS `bigint` (literal `123n` or
 // declared `bigint`). It rides along arithmetic so division can pick the right
 // JS semantics: `number / number` is real, but `bigint / bigint` is integer.
+/**
+ * Resolved types used by the typed IR.
+ *
+ * @since 0.1.0
+ * @category models
+ */
 export type Ty =
   | { kind: "bool" }
   | { kind: "nat"; big?: boolean }
@@ -30,13 +38,21 @@ export type Ty =
   | { kind: "fn"; params: Ty[]; result: Ty }
   | { kind: "unknown" }
 
-/** True for an int/nat that came from a TS `bigint` (integer division semantics). */
+/** True for an int/nat that came from a TS `bigint` (integer division semantics).
+ *
+ * @since 0.1.0
+ * @category utilities
+ */
 export function isBigInt(ty: Ty): boolean {
   return (ty.kind === "int" || ty.kind === "nat") && !!ty.big;
 }
 
 /** Structural equality on Ty. Used to decide whether a tuple type is homogeneous
- *  (all elements equal ⇒ lower to `seq`) vs heterogeneous (⇒ keep as `tuple`). */
+ *  (all elements equal ⇒ lower to `seq`) vs heterogeneous (⇒ keep as `tuple`).
+ *
+ * @since 0.1.0
+ * @category utilities
+ */
 export function tyEqual(a: Ty, b: Ty): boolean {
   if (a.kind !== b.kind) return false;
   switch (a.kind) {
@@ -67,13 +83,23 @@ export function tyEqual(a: Ty, b: Ty): boolean {
   }
 }
 
+/**
+ * Call classification assigned during resolution.
+ *
+ * @since 0.1.0
+ * @category models
+ */
 export type CallKind = "pure" | "method" | "spec-pure" | "unknown"
 
 /** Typed counterpart of RawChainStep. Carries the result-type at this step.
  *  `builtinId` is the builtin identity assigned once by resolve
  *  (DESIGN_LS_IN_LS.md §3): present iff `(receiver type kind, method name)`
  *  matched the registry at resolve time. Downstream passes read
- *  classification off the stamp instead of re-recognizing by spelling. */
+ *  classification off the stamp instead of re-recognizing by spelling.
+ *
+ * @since 0.1.0
+ * @category models
+ */
 export type TChainStep =
   | { kind: "field"; name: string; ty: Ty }
   | { kind: "call"; args: TExpr[]; ty: Ty; callKind: CallKind; builtinId?: BuiltinId }
@@ -81,6 +107,12 @@ export type TChainStep =
 
 // ── Expressions ──────────────────────────────────────────────
 
+/**
+ * Typed source-shaped expression variants.
+ *
+ * @since 0.1.0
+ * @category models
+ */
 export type TExpr =
   | { kind: "var"; name: string; ty: Ty }
   | { kind: "num"; value: number; ty: Ty }
@@ -100,12 +132,14 @@ export type TExpr =
       ofVariant?: string }                  // which union variant the field is read from, when narrowing determined it
   | { kind: "record"; spread: TExpr | null; fields: { name: string; value: TExpr }[]; ty: Ty }
   | { kind: "arrayLiteral"; elems: TExpr[]; ty: Ty }
-  | { kind: "lambda"; params: { name: string; ty: Ty }[]; body: TStmt[]; ty: Ty }
+  | { kind: "lambda"; params: { name: string; ty: Ty }[]; body: TStmt[]; ty: Ty; matchExpression?: boolean }
   | { kind: "conditional"; cond: TExpr; then: TExpr; else: TExpr; ty: Ty }
   | { kind: "optChain"; obj: TExpr; chain: TChainStep[]; ty: Ty }
   | { kind: "nullish"; left: TExpr; right: TExpr; ty: Ty }
   | { kind: "someMatch"; scrutinee: TExpr; binder: string; binderTy: Ty;
       someBody: TExpr; noneBody: TExpr; ty: Ty }
+  // `name` holds `value`, evaluated once, before `body`: a spread operand read field by field.
+  | { kind: "let"; name: string; value: TExpr; body: TExpr; ty: Ty }
   | { kind: "tagMatch"; scrutinee: TExpr; typeName: string;
       cases: { variant: string; body: TExpr }[];
       fallthrough: TExpr | null; ty: Ty }
@@ -119,6 +153,12 @@ export type TExpr =
 
 // ── Statements ───────────────────────────────────────────────
 
+/**
+ * Resolved source-shaped statement variants.
+ *
+ * @since 0.1.0
+ * @category models
+ */
 export type TStmt =
   | { kind: "let"; name: string; ty: Ty; mutable: boolean; init: TExpr }
   | { kind: "assign"; target: string; value: TExpr }
@@ -141,7 +181,8 @@ export type TStmt =
   | { kind: "throw" }
   | { kind: "ghostLet"; name: string; ty: Ty; init: TExpr }
   | { kind: "ghostAssign"; target: string; value: TExpr }
-  | { kind: "assert"; expr: TExpr; assumed?: boolean }
+  /** `witness`: the goal with its inner exists body replaced by the pick predicate (`forall(i, A ==> exists(k, C))`). */
+  | { kind: "assert"; expr: TExpr; assumed?: boolean; witness?: TExpr }
   | { kind: "someMatch"; scrutinee: TExpr; binder: string; binderTy: Ty;
       someBody: TStmt[]; noneBody: TStmt[] }
   | { kind: "tagMatch"; scrutinee: TExpr; typeName: string;
@@ -150,18 +191,34 @@ export type TStmt =
 
 /** Statement kinds that unconditionally leave the enclosing block. Shared by
  *  resolve (block-tail narrowing) and narrow (isTerminating); works on raw and
- *  typed IR alike since both use these kind strings. */
+ *  typed IR alike since both use these kind strings.
+ *
+ * @since 0.1.0
+ * @category utilities
+ */
 export function isTerminatorKind(kind: string): boolean {
   return kind === "return" || kind === "throw" || kind === "break" || kind === "continue";
 }
 
 // ── Top-level ────────────────────────────────────────────────
 
+/**
+ * Typed function parameter.
+ *
+ * @since 0.1.0
+ * @category models
+ */
 export interface TParam {
   name: string;
   ty: Ty;
 }
 
+/**
+ * Typed function signature, contract, and body.
+ *
+ * @since 0.1.0
+ * @category models
+ */
 export interface TFunction {
   name: string;
   typeParams: string[];
@@ -172,23 +229,42 @@ export interface TFunction {
   decreases: TExpr | null;
   isPure: boolean;          // no while, no mutable let
   forcePure: boolean;       // //@ pure — emit function by method if body can't be pure
+  opaque: boolean;          // //@ opaque — emit `opaque function`, revealed in its own contract lemma
+  reveals: string[];        // //@ reveal f — reveal opaque `f` at the start of this function's proof
   autohavoc: boolean;       // //@ autohavoc — abstract unmodellable exprs to havoc
   body: TStmt[];
 }
 
+/**
+ * Typed class fields and methods.
+ *
+ * @since 0.1.0
+ * @category models
+ */
 export interface TClass {
   name: string;
   fields: { name: string; ty: Ty }[];
   methods: TFunction[];
 }
 
+/**
+ * Typed constant and initializer.
+ *
+ * @since 0.1.0
+ * @category models
+ */
 export interface TConst {
   name: string;
   ty: Ty;
-  value: TExpr;
+  /** null: declared without a value (`RawConst`). */
+  value: TExpr | null;
 }
 
-/** Resolved counterpart of RawExtern. */
+/** Resolved counterpart of RawExtern.
+ *
+ * @since 0.1.0
+ * @category models
+ */
 export interface TExtern {
   qualified: string;
   flat: string;
@@ -200,6 +276,12 @@ export interface TExtern {
   impure: boolean;
 }
 
+/**
+ * Resolved module consumed by narrowing and lowering.
+ *
+ * @since 0.1.0
+ * @category models
+ */
 export interface TModule {
   file: string;
   typeDecls: import("./types.js").TypeDeclInfo[];

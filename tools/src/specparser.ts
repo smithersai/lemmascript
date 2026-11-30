@@ -1,11 +1,20 @@
 /**
  * Spec expression parser.
  * Parses //@ annotation expressions into RawExpr AST nodes.
+ *
+ * @since 0.1.0
  */
 
 import type { RawExpr } from "./rawir.js";
 import { normalizeBigIntLiteral } from "./rawir.js";
+import { regexTestName } from "./regex.js";
 
+/**
+ * Specification expressions before type resolution.
+ *
+ * @since 0.1.0
+ * @category models
+ */
 export type Expr = RawExpr;
 
 // ── Tokenizer ────────────────────────────────────────────────
@@ -17,9 +26,10 @@ type Token =
   | { type: "ident"; value: string }
   | { type: "op"; value: string }
   | { type: "punc"; value: string }
-  | { type: "result"; value: undefined };
+  | { type: "result"; value: undefined }
+  | { type: "matches"; value: undefined };
 
-const MULTI_OPS = ["<==>", "==>", "===", "!==", "==", "!=", ">=", "<=", "&&", "||"];
+const MULTI_OPS = ["<==>", "==>", "===", "!==", "==", "!=", ">=", "<=", "&&", "||", "??"];
 
 /** Numeric literals accepted in specs. BigInts are recognized first so their
  *  exact value never passes through Number; ordinary numbers additionally
@@ -34,6 +44,12 @@ function tokenize(input: string): Token[] {
   let i = 0;
   while (i < input.length) {
     if (/\s/.test(input[i])) { i++; continue; }
+
+    if (input[i] === "\\" && input.slice(i + 1, i + 8) === "matches") {
+      tokens.push({ type: "matches", value: undefined });
+      i += 8;
+      continue;
+    }
 
     if (input[i] === "\\" && input.slice(i + 1, i + 7) === "result") {
       tokens.push({ type: "result", value: undefined });
@@ -123,6 +139,9 @@ class Parser {
       throw new Error(`Expected ${type}${value ? ` '${value}'` : ""}, got ${t ? JSON.stringify(t) : "EOF"}`);
     return t;
   }
+  spreadAhead() {
+    return [0, 1, 2].every((n) => { const t = this.tokens[this.pos + n]; return t?.type === "punc" && t.value === "."; });
+  }
   match(type: string, value?: string) {
     const t = this.peek();
     if (t && t.type === type && (value === undefined || t.value === value)) {
@@ -153,7 +172,7 @@ class Parser {
   }
 
   parseTernary(): Expr {
-    const cond = this.parseOr();
+    const cond = this.parseNullish();
     if (this.match("op", "?")) {
       const then_ = this.parseIff();
       this.expect("punc", ":");
@@ -161,6 +180,14 @@ class Parser {
       return { kind: "conditional", cond, then: then_, else: else_ };
     }
     return cond;
+  }
+
+  // `a ?? b`, as in the checked code: an optional's value, or `b` when it is absent. Looser than `||`, as
+  // TypeScript's grammar requires parentheses to mix them.
+  parseNullish(): Expr {
+    let left = this.parseOr();
+    while (this.match("op", "??")) left = { kind: "nullish", left, right: this.parseOr() };
+    return left;
   }
 
   parseOr(): Expr {
@@ -248,6 +275,16 @@ class Parser {
     const t = this.peek();
     if (!t) throw new Error("Unexpected end of expression");
     if (t.type === "result") { this.advance(); return { kind: "result" }; }
+    // \matches("pattern", s): `/pattern/.test(s)` in a contract, decided by the proved matcher (regex.ts).
+    if (t.type === "matches") {
+      this.advance();
+      this.expect("punc", "(");
+      const pattern = this.expect("str").value as string;
+      this.expect("punc", ",");
+      const subject = this.parseIff();
+      this.expect("punc", ")");
+      return { kind: "call", fn: { kind: "var", name: regexTestName(pattern, "") }, args: [subject] };
+    }
     if (t.type === "num") { this.advance(); return { kind: "num", value: t.value }; }
     if (t.type === "bigint") { this.advance(); return { kind: "bigint", value: t.value }; }
     if (t.type === "str") { this.advance(); return { kind: "str", value: t.value }; }
@@ -279,7 +316,9 @@ class Parser {
         this.expect("punc", ")");
         return { kind: "emptyCollection", collectionType: name as "Set" | "Map", tsType };
       }
-      if (t.value === "forall" || t.value === "exists") {
+      // A quantifier is `forall(` or `exists(`; a bare `forall` or `exists` is a TypeScript name like any other.
+      const opens = this.tokens[this.pos + 1];
+      if ((t.value === "forall" || t.value === "exists") && opens?.type === "punc" && opens.value === "(") {
         const q = t.value as "forall" | "exists";
         this.advance();
         this.expect("punc", "(");
@@ -305,18 +344,41 @@ class Parser {
     }
     if (t.type === "punc" && t.value === "[") {
       this.advance();
-      const elems: Expr[] = [];
+      // Keep the same concat tree as executable array spreads. Literal-only
+      // arrays retain their original IR; each spread contributes its sequence.
+      const segments: Expr[] = [];
+      let elems: Expr[] = [];
+      const flush = () => {
+        if (elems.length > 0) { segments.push({ kind: "arrayLiteral", elems }); elems = []; }
+      };
       if (!this.match("punc", "]")) {
-        elems.push(this.parseIff());
-        while (this.match("punc", ",")) elems.push(this.parseIff());
+        do {
+          if (this.spreadAhead()) {
+            this.pos += 3;
+            flush();
+            segments.push(this.parseIff());
+          } else elems.push(this.parseIff());
+        } while (this.match("punc", ",") && !(this.peek()?.type === "punc" && this.peek()?.value === "]"));
         this.expect("punc", "]");
       }
-      return { kind: "arrayLiteral", elems };
+      flush();
+      if (segments.length === 0) return { kind: "arrayLiteral", elems: [] };
+      return segments.reduce((left, right) => ({ kind: "binop", op: "arrayConcat", left, right }));
     }
     if (t.type === "punc" && t.value === "{") {
       this.advance();
       const fields: { name: string; value: Expr }[] = [];
+      let spread: Expr | null = null;
       if (!this.match("punc", "}")) {
+        // `{ ...base, f: v }`: the spread comes first, like the executable object literal the checker accepts.
+        if (this.spreadAhead()) {
+          this.pos += 3;
+          spread = this.parseIff();
+          if (!this.match("punc", ",")) {
+            this.expect("punc", "}");
+            return { kind: "record", spread, fields };
+          }
+        }
         const name = this.expect("ident").value as string;
         this.expect("punc", ":");
         fields.push({ name, value: this.parseIff() });
@@ -327,12 +389,18 @@ class Parser {
         }
         this.expect("punc", "}");
       }
-      return { kind: "record", spread: null, fields };
+      return { kind: "record", spread, fields };
     }
     throw new Error(`Unexpected: ${JSON.stringify(t)}`);
   }
 }
 
+/**
+ * Parse specification text into a raw expression.
+ *
+ * @since 0.1.0
+ * @category utilities
+ */
 export function parseExpr(input: string): Expr {
   return new Parser(tokenize(input)).parse();
 }

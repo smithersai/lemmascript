@@ -3,8 +3,11 @@
  *
  * Uses linked environments (Scheme-style) for lexical scoping.
  * No mutation — each let extends the chain, lookup walks it.
+ *
+ * @since 0.1.0
  */
 
+import { isRegexTestName } from "./regex.js";
 import type { RawExpr, RawStmt, RawFunction, RawModule } from "./rawir.js";
 import type { Ty, TExpr, TStmt, TFunction, TModule, TParam, CallKind } from "./typedir.js";
 import { isBigInt, tyEqual, isTerminatorKind } from "./typedir.js";
@@ -123,6 +126,12 @@ function resolveTsType(tsType: string, overrides: Map<string, string>, varName?:
 /** Infer a conditional's result type after its branches have been resolved or
  *  contextually coerced. A void branch is the source-level null/undefined arm. */
 function conditionalResultTy(thenTy: Ty, elseTy: Ty): Ty {
+  // A real branch and an integral branch make a real conditional; lowering lifts the integral branch.
+  const integral = (t: Ty) => t.kind === "int" || t.kind === "nat";
+  if ((thenTy.kind === "real" && integral(elseTy)) || (elseTy.kind === "real" && integral(thenTy))) return { kind: "real" };
+  // Natural values embed in signed integers; branch order must not lose a negative arm.
+  if (integral(thenTy) && integral(elseTy) && (thenTy.kind === "int" || elseTy.kind === "int"))
+    return thenTy.kind === "int" ? thenTy : elseTy;
   let ty = thenTy.kind !== "unknown" ? thenTy : elseTy;
   if (thenTy.kind === "void" && elseTy.kind !== "void" && elseTy.kind !== "unknown") {
     ty = { kind: "optional", inner: elseTy };
@@ -167,6 +176,46 @@ function findSynthArrayUnion(name: string, typeDecls: TypeDeclInfo[]): TypeDeclI
   return null;
 }
 
+/** A named string-literal union lowers to its own datatype, but at runtime it is
+ *  a plain string, so TypeScript lets it flow into a `string` slot or into a
+ *  union whose members include all of its own. Widen it there with a match on
+ *  its members: each constructor becomes its own spelling, as a string or as
+ *  the superset's constructor of that spelling. Any other pairing, including a
+ *  target that lacks one of the members, is left for the backend to reject. */
+function widenStringUnion(value: TExpr, targetTy: Ty, typeDecls: TypeDeclInfo[]): TExpr {
+  if (value.kind === "conditional") {
+    const then_ = widenStringUnion(value.then, targetTy, typeDecls);
+    const else_ = widenStringUnion(value.else, targetTy, typeDecls);
+    if (then_ === value.then && else_ === value.else) return value;
+    return { ...value, then: then_, else: else_, ty: conditionalResultTy(then_.ty, else_.ty) };
+  }
+  if (value.ty.kind !== "user") return value;
+  const source = declOfKind(typeDecls, value.ty.name, "string-union");
+  if (!source?.values?.length) return value;
+  let bodyTy: Ty;
+  if (targetTy.kind === "string") {
+    bodyTy = { kind: "string" };
+  } else if (targetTy.kind === "user" && targetTy.name !== value.ty.name) {
+    const target = declOfKind(typeDecls, targetTy.name, "string-union");
+    if (!target?.values || !source.values.every(v => target.values!.includes(v))) return value;
+    bodyTy = targetTy;
+  } else {
+    return value;
+  }
+  return {
+    kind: "tagMatch", scrutinee: value, typeName: source.name,
+    cases: source.values.map(v => ({ variant: v, body: { kind: "str", value: v, ty: bodyTy } })),
+    fallthrough: null, ty: bodyTy,
+  };
+}
+
+/** The common type of two compared string-literal union values: the string, or
+ *  the union whose members include the other's. */
+function widenStringUnionPair(left: TExpr, right: TExpr, typeDecls: TypeDeclInfo[]): [TExpr, TExpr] {
+  if (left.kind === "str" || right.kind === "str") return [left, right];
+  return [widenStringUnion(left, right.ty, typeDecls), widenStringUnion(right, left.ty, typeDecls)];
+}
+
 /** Coerce `value` to `targetTy` at an assignment-position. Mirrors TS subtyping
  *  for the two upcast shapes LS synthesizes:
  *    - `T` into `optional<T>` slot  → wrap with `Some(...)`
@@ -174,8 +223,62 @@ function findSynthArrayUnion(name: string, typeDecls: TypeDeclInfo[]): TypeDeclI
  *    - `U`   into a synth `T[] | U` slot → wrap with `NonArrayBranch(...)`
  *  Returns `value` unchanged if no coercion applies (types already match,
  *  source is unknown, or no rule matches). */
+/** The record declaration behind a user type, through aliases (`type AccountState = ModelAccount`). */
+function recordDeclOf(ty: Ty, typeDecls: TypeDeclInfo[]): TypeDeclInfo | undefined {
+  let name = ty.kind === "user" ? tyBaseName(ty.name) : undefined;
+  for (let hops = 0; name !== undefined && hops < 8; hops++) {
+    const d = declOf(typeDecls, name);
+    if (d?.kind === "record") return d;
+    name = d?.kind === "alias" && d.aliasOf && /^\w+$/.test(d.aliasOf) ? d.aliasOf : undefined;
+  }
+  return undefined;
+}
+
+/** TypeScript's structural assignability of one record to another: each target field is a field of `value`'s record
+ *  of the same type, or optional and absent (`{ op, page }` as a request whose `recovery?` is absent); fields the
+ *  target lacks are dropped (a `Pending` passed as a `Ref`, fixtures/structural). The target record reads each field
+ *  from `value`, read once, and leaves the others absent. */
+function widenRecord(value: TExpr, targetTy: Ty, typeDecls: TypeDeclInfo[]): TExpr | null {
+  const target = targetTy.kind === "optional" ? targetTy.inner : targetTy;
+  if (value.ty.kind !== "user" || target.kind !== "user" || tyEqual(value.ty, target)) return null;
+  const from = recordDeclOf(value.ty, typeDecls), to = recordDeclOf(target, typeDecls);
+  if (!from?.fields || !to?.fields || from === to) return null;
+  const same = (a: Ty | undefined, b: Ty | undefined) => a !== undefined && b !== undefined && (tyEqual(a, b) || (b.kind === "optional" && tyEqual(a, b.inner)));
+  if (!from.fields.every(g => { const f = to.fields!.find(t => t.name === g.name); return f === undefined || same(g.type, f.type); })) return null;
+  if (!to.fields.every(f => from.fields!.some(g => g.name === f.name) || f.type?.kind === "optional")) return null;
+  const input: TExpr = value.kind === "var" ? value : { kind: "var", name: freshName("_widened"), ty: value.ty };
+  const fields = to.fields.map(f => {
+    const g = from.fields!.find(d => d.name === f.name);
+    const read: TExpr = g ? { kind: "field", obj: input, field: f.name, ty: g.type! } : { kind: "var", name: "undefined", ty: { kind: "void" } };
+    return { name: f.name, value: g && f.type!.kind === "optional" && g.type!.kind !== "optional" ? wrapSome(read, f.type!) : read };
+  });
+  const record: TExpr = { kind: "record", spread: null, fields, ty: target };
+  if (input === value) return record;
+  const lambda: TExpr = { kind: "lambda", params: [{ name: (input as { name: string }).name, ty: value.ty }],
+    body: [{ kind: "return", value: record }], ty: { kind: "fn", params: [value.ty], result: target } };
+  return { kind: "call", fn: lambda, args: [value], ty: target, callKind: "pure" };
+}
+
+/** `widenRecord` element by element: a list of records passed where a list of another record is expected (TypeScript
+ *  arrays are covariant) is that list mapped to the target record. */
+function widenRecordList(value: TExpr, targetTy: Ty, typeDecls: TypeDeclInfo[]): TExpr | null {
+  const target = targetTy.kind === "optional" ? targetTy.inner : targetTy;
+  if (value.ty.kind !== "array" || target.kind !== "array" || tyEqual(value.ty, target)) return null;
+  const item: TExpr = { kind: "var", name: freshName("_item"), ty: value.ty.elem };
+  const elem = widenRecord(item, target.elem, typeDecls);
+  if (elem === null) return null;
+  const lambda: TExpr = { kind: "lambda", params: [{ name: (item as { name: string }).name, ty: value.ty.elem }],
+    body: [{ kind: "return", value: elem }], ty: { kind: "fn", params: [value.ty.elem], result: target.elem } };
+  const builtinId = recognizeBuiltin(value.ty, "map");
+  return { kind: "call", fn: { kind: "field", obj: value, field: "map", ty: { kind: "unknown" } }, args: [lambda], ty: target,
+    callKind: "method", ...(builtinId ? { builtinId } : {}) };
+}
+
 function coerceToTargetTy(value: TExpr, targetTy: Ty, typeDecls: TypeDeclInfo[]): TExpr {
   value = coerceStr(value, targetTy);
+  value = widenStringUnion(value, targetTy.kind === "optional" ? targetTy.inner : targetTy, typeDecls);
+  value = widenRecord(value, targetTy, typeDecls) ?? value;
+  value = widenRecordList(value, targetTy, typeDecls) ?? value;
   if (value.ty.kind === "unknown" || value.ty.kind === "void") return value;
   if (targetTy.kind === "optional" && value.ty.kind !== "optional") {
     return wrapSome(value, targetTy);
@@ -223,6 +326,17 @@ function collectEarlyReturnNarrowings(cond: TExpr): { varName: string; innerTy: 
 /** Negated discriminant check (`path.kind !== "lit"`) on a var or field path.
  *  After `if (path.kind !== "lit") return`, the rest of the block knows the
  *  path is that variant. */
+/** The field paths a false `cond` proves present: `model.issues === undefined`, or each such disjunct of an `||` chain.
+ *  The else-branch of `cond ? a : b`, and the rest of a block after `if (cond) return`, read them narrowed
+ *  (fixtures/update-shapes, `found`). */
+function negatedPathPresences(cond: TExpr): NarrowedPath[] {
+  if (cond.kind === "binop" && cond.op === "||") return [...negatedPathPresences(cond.left), ...negatedPathPresences(cond.right)];
+  const f = presentFact(cond);
+  if (!f || !f.negated || f.scrutinee.kind === "var") return [];
+  const path = asTExprAccessPath(f.scrutinee);
+  return path ? [{ path, narrowedTy: f.innerTy }] : [];
+}
+
 function negatedVariantCheck(cond: TExpr): NarrowedPath | null {
   if (cond.kind === "binop" && cond.op === "!==" && cond.right.kind === "str" &&
       cond.left.kind === "field" && cond.left.isDiscriminant && cond.left.obj.ty.kind === "user") {
@@ -667,20 +781,35 @@ function lookupFieldTy(objTy: Ty, field: string, ctx: Ctx): { ty: Ty; isDiscrimi
 
 // ── Resolve expressions ──────────────────────────────────────
 
-// Fresh-binder counter for the someMatches synthesized by object-spread merge.
+// Fresh-binder counter for the lets and someMatches synthesized by object-spread merge.
 let mergeBinder = 0;
+
+/** A variable or a field path on one: reading it again evaluates nothing. */
+function isAccessPath(e: TExpr): boolean {
+  return e.kind === "var" || (e.kind === "field" && isAccessPath(e.obj));
+}
 
 /** Expand `{ ...base, ...override }` into a faithful field-wise merge. Driven by
  *  the result record type's fields: an override field wins when present, else the
  *  base's field shows through. Optional fields decide presence at runtime
- *  (`Some?`); an `Option`-typed override is the whole merge guarded by its tag. */
+ *  (`Some?`); an `Option`-typed override is the whole merge guarded by its tag.
+ *  JavaScript evaluates each operand once, base first, even when the override
+ *  replaces every base field, so an operand that is not an access path is bound
+ *  once, in that order, and its fields are read from the binding. */
 function resolveRecordMerge(base: RawExpr, override: RawExpr, ctx: Ctx): TExpr {
   const tbase = resolveExpr(base, ctx);
   const tover = resolveExpr(override, ctx);
   const overInner = tover.ty.kind === "optional" ? tover.ty.inner : tover.ty;
   // Result record type: prefer the override's (an optional override still merges
   // into its inner type), else the base's.
-  const rTy = overInner.kind === "user" ? overInner
+  // An override holding a strict subset of the base's fields is a patch: the
+  // result keeps the base's type and the fields the override lacks show through.
+  const baseDecl = tbase.ty.kind === "user" ? declOfKind(ctx.typeDecls, tbase.ty.name, "record") : undefined;
+  const overDecl = overInner.kind === "user" ? declOfKind(ctx.typeDecls, overInner.name, "record") : undefined;
+  const patch = !!baseDecl?.fields && !!overDecl?.fields && overDecl !== baseDecl
+    && overDecl.fields.length < baseDecl.fields.length
+    && overDecl.fields.every(f => baseDecl.fields!.some(b => b.name === f.name));
+  const rTy = !patch && overInner.kind === "user" ? overInner
             : tbase.ty.kind === "user" ? tbase.ty : null;
   const decl = rTy ? declOfKind(ctx.typeDecls, rTy.name, "record") : undefined;
   if (!rTy || !decl?.fields) {
@@ -697,9 +826,23 @@ function resolveRecordMerge(base: RawExpr, override: RawExpr, ctx: Ctx): TExpr {
     kind: "record", spread: null, ty: userTy,
     fields: fields.map(f => {
       const ft = f.type!;
+      if (patch && !overDecl!.fields!.some(o => o.name === f.name)) return { name: f.name, value: { kind: "field", obj: bv, field: f.name, ty: ft } };
+      // A patch's required field over the result's optional one (`step: string` over `step?: string`) is present:
+      // write it, wrapped. Reading it as the result's Option matched on a plain value.
+      const overField = patch ? overDecl!.fields!.find(o => o.name === f.name) : undefined;
+      if (ft.kind === "optional" && overField?.type && overField.type.kind !== "optional")
+        return { name: f.name, value: wrapSome({ kind: "field", obj: ov, field: f.name, ty: overField.type }, ft) };
       const ovf: TExpr = { kind: "field", obj: ov, field: f.name, ty: ft };
-      if (ft.kind !== "optional") return { name: f.name, value: ovf };  // required: override always provides
-      // optional: override field wins iff present, else base's field
+      // A required key always overrides, even when it holds `null` or `undefined`.
+      const presence = (overField ?? (overDecl ?? decl).fields?.find(o => o.name === f.name))?.presence;
+      if (ft.kind !== "optional" || presence === "required") return { name: f.name, value: ovf };
+      // An optional key overrides iff present. The Option is the value, not the presence: it decides presence only
+      // when the key cannot hold `undefined` (`exactOptionalPropertyTypes`) or `null`.
+      if (presence !== "absent-only") {
+        throw new Error(`object spread merge { ...a, ...b }: optional field '${f.name}' of ${tyToCanonical(tover.ty)} ` +
+          `may be present with an undefined or null value, which the proof model cannot tell from absent; enable ` +
+          `exactOptionalPropertyTypes and type the field without undefined or null`);
+      }
       const bvf: TExpr = { kind: "field", obj: bv, field: f.name, ty: ft };
       const binder = freshName(`_m${mergeBinder++}`);
       // someBody is the unwrapped present value; transform re-wraps each arm in
@@ -710,15 +853,20 @@ function resolveRecordMerge(base: RawExpr, override: RawExpr, ctx: Ctx): TExpr {
       } };
     }),
   });
-  if (tover.ty.kind === "optional") {
+  const bound = (operand: TExpr, body: (value: TExpr) => TExpr): TExpr => {
+    if (isAccessPath(operand)) return body(operand);
+    const name = freshName(`_ms${mergeBinder++}`);
+    return { kind: "let", name, value: operand, body: body({ kind: "var", name, ty: operand.ty }), ty: userTy };
+  };
+  return bound(tbase, bv => bound(tover, ov => {
+    if (ov.ty.kind !== "optional") return merged(bv, ov);
     // override may be absent (undefined spreads nothing) → base unchanged
     const binder = freshName(`_mo${mergeBinder++}`);
     return {
-      kind: "someMatch", scrutinee: tover, binder, binderTy: userTy,
-      someBody: merged(tbase, { kind: "var", name: binder, ty: userTy }), noneBody: tbase, ty: userTy,
+      kind: "someMatch", scrutinee: ov, binder, binderTy: userTy,
+      someBody: merged(bv, { kind: "var", name: binder, ty: userTy }), noneBody: bv, ty: userTy,
     };
-  }
-  return merged(tbase, tover);
+  }));
 }
 
 /** `rec[k]` where `rec` is a record and `k` an enum of its field names. A *named*
@@ -803,17 +951,31 @@ function resolveExpr(e: RawExpr, ctx: Ctx): TExpr {
       let rightCtx = ctx;
       let rawRight = e.right;
       if (e.op === "&&" || e.op === "==>") {
-        rightCtx = collectAndChainNarrowings(left, ctx);
+        // A `k in m` on the left also holds on the right, so `m[k]` there is the value, not an Option: Dafny checks
+        // the right operand's well-formedness under the left one, as `if (k in m)` does.
+        rightCtx = withInAtoms(collectAndChainNarrowings(left, ctx), extractInAtoms(left));
+      }
+      // A contract literal compared with a typed value takes that type, so `\\result.commands == [{ type: "T" }]`
+      // builds the declared datatype and not an anonymous tuple.
+      if (ctx.inSpec && (e.op === "===" || e.op === "!==") && (rawRight.kind === "record" || rawRight.kind === "arrayLiteral")) {
+        rightCtx = { ...rightCtx, returnTy: left.ty };
       }
       let right = resolveExpr(rawRight, rightCtx);
       if (e.op === "===" || e.op === "!==") {
         left = coerceStr(left, right.ty);
         right = coerceStr(right, left.ty);
+        [left, right] = widenStringUnionPair(left, right, ctx.typeDecls);
         // Spec (`//@`) comparisons are proof-only, so they can't diverge at
         // runtime; only warn on executable code.
         if (!ctx.inSpec && refEqHazard(left.ty, ctx.typeDecls) && refEqHazard(right.ty, ctx.typeDecls)) {
           warnRefEq(e.op, left.ty, right.ty);
         }
+      }
+      // `c || "red"` over a string union defaults to one of its members, a constructor and not a string.
+      if (e.op === "||" && right.kind === "str") {
+        const leftTy = left.ty.kind === "optional" ? left.ty.inner : left.ty;
+        if (leftTy.kind === "user" && (declOfKind(ctx.typeDecls, leftTy.name, "string-union")?.values?.includes(right.value) ?? false))
+          right = coerceStr(right, leftTy);
       }
       let ty: Ty = { kind: "unknown" };
       // <==> is bool like the comparisons; unlike ==>, neither side narrows
@@ -825,6 +987,8 @@ function resolveExpr(e: RawExpr, ctx: Ctx): TExpr {
         ty = (e.right.kind === "var" && e.right.name === "undefined") ? left.ty : left.ty.inner;
       }
       else if (e.op === "||") ty = right.ty;
+      // A concatenated list (`[a, ...(c ? [b] : [])]`) has its parts' type, so a target field can wrap it.
+      else if (e.op === "arrayConcat") ty = left.ty.kind === "array" && left.ty.elem.kind !== "unknown" ? left.ty : right.ty;
       else if (e.op === "/") {
         // `number / number` is real (floating-point) division: 3 / 2 === 1.5,
         // never 1 — an integer quotient requires an explicit Math.floor (which
@@ -833,18 +997,30 @@ function resolveExpr(e: RawExpr, ctx: Ctx): TExpr {
         ty = (isBigInt(left.ty) || isBigInt(right.ty)) ? { kind: "int", big: true } : { kind: "real" };
       }
       else if (["+", "-", "*", "%"].includes(e.op)) {
-        ty = (left.ty.kind === "real" || right.ty.kind === "real") ? { kind: "real" } : left.ty;
+        // A natural left operand stays natural only where the result cannot go negative: `a - b`
+        // can, and so can `+` or `*` with a signed or untyped right operand. A stale `nat` would
+        // skip JSRem, and Euclidean `(1 - 4) % 2` is 1 where JavaScript gives -1. `%` takes the
+        // dividend's sign.
+        const signed = left.ty.kind === "nat" && (e.op === "-" || (e.op !== "%" && right.ty.kind !== "nat"));
+        ty = (left.ty.kind === "real" || right.ty.kind === "real") ? { kind: "real" }
+          : signed ? { ...left.ty, kind: "int" } : left.ty;
       }
       return { kind: "binop", op: e.op, left, right, ty };
     }
 
     case "unop": {
       const expr = resolveExpr(e.expr, ctx);
-      const ty: Ty = e.op === "!" ? { kind: "bool" } : e.op === "typeof" ? { kind: "string" } : expr.ty;
+      const ty: Ty = e.op === "!" ? { kind: "bool" } : e.op === "typeof" ? { kind: "string" }
+        : e.op === "-" && expr.ty.kind === "nat" ? { kind: "int" } : expr.ty;
       return { kind: "unop", op: e.op, expr, ty };
     }
 
     case "call": {
+      // A RegExp test (extract.ts): a pure boolean of its string, decided by the proved matcher (regex.ts).
+      if (e.fn.kind === "var" && isRegexTestName(e.fn.name) && e.args.length === 1) {
+        const subject = resolveExpr(e.args[0], ctx);
+        return { kind: "call", fn: { kind: "var", name: e.fn.name, ty: { kind: "unknown" } }, args: [subject], ty: { kind: "bool" }, callKind: "pure" };
+      }
       // perm(a, b): spec-only permutation predicate — true iff `a` and `b` are
       // reorderings of each other (equal as multisets). Lowers to the `Perm`
       // preamble (Dafny `multiset(a) == multiset(b)`; Lean `a.toList ~ b.toList`).
@@ -889,7 +1065,13 @@ function resolveExpr(e: RawExpr, ctx: Ctx): TExpr {
           };
         }
       }
-      const fn = resolveExpr(e.fn, ctx);
+      let fn = resolveExpr(e.fn, ctx);
+      // A string method on a string-union value (`role.slice(1)`): the value is a string at runtime, so the receiver
+      // widens to `string` for the method (fixtures/update-returns).
+      if (fn.kind === "field" && fn.obj.ty.kind === "user" && declOfKind(ctx.typeDecls, fn.obj.ty.name, "string-union")
+          && recognizeBuiltin({ kind: "string" }, fn.field) !== null) {
+        fn = { ...fn, obj: widenStringUnion(fn.obj, { kind: "string" }, ctx.typeDecls) };
+      }
       const rawArgs = inferLambdaParamTypes(fn, e.args, ctx);
       // For .push() on a typed array, resolve args with element type context
       let argCtx = ctx;
@@ -915,6 +1097,11 @@ function resolveExpr(e: RawExpr, ctx: Ctx): TExpr {
       if (fn.kind === "field" && fn.field === "with" && fn.obj.ty.kind === "array" && args.length === 2) {
         args = [args[0], coerceToTargetTy(args[1], fn.obj.ty.elem, ctx.typeDecls)];
       }
+      // `arr.includes(x)` and `arr.indexOf(x)` search for an element: a string literal searched for in a string-union
+      // array is that union's member, as TypeScript reads it (`tests/union-search.test.ts`).
+      if (fn.kind === "field" && (fn.field === "includes" || fn.field === "indexOf") && fn.obj.ty.kind === "array" && args.length >= 1) {
+        args = [coerceToTargetTy(args[0], fn.obj.ty.elem, ctx.typeDecls), ...args.slice(1)];
+      }
       let ty = inferMethodReturnTy(fn, args, ctx);
       // For same-file function calls, use the known return type
       if (ty.kind === "unknown" && fn.kind === "var" && ctx.fnReturns.has(fn.name)) {
@@ -925,6 +1112,8 @@ function resolveExpr(e: RawExpr, ctx: Ctx): TExpr {
         const varTy = lookup(ctx.env, fn.name);
         if (varTy?.kind === "fn") ty = varTy.result;
       }
+      // An immediately invoked arrow: its result type.
+      if (ty.kind === "unknown" && fn.kind === "lambda" && fn.ty.kind === "fn") ty = fn.ty.result;
       // filterMap: `seqOfOption.filter(x => x !== undefined)` (a defined-check,
       // typically with an `x is T` type guard) drops the Nones AND unwraps to
       // seq<T>. Rewrite to a synthetic `filterSome` call lowered to the proven
@@ -976,7 +1165,11 @@ function resolveExpr(e: RawExpr, ctx: Ctx): TExpr {
     }
 
     case "field": {
-      const obj = resolveExpr(e.obj, ctx);
+      let obj = resolveExpr(e.obj, ctx);
+      // A string-union value's length (`role.length`) is its string's.
+      if (e.field === "length" && obj.ty.kind === "user" && declOfKind(ctx.typeDecls, obj.ty.name, "string-union")) {
+        obj = widenStringUnion(obj, { kind: "string" }, ctx.typeDecls);
+      }
       let isDiscriminant = false;
       let ty: Ty = { kind: "unknown" };
 
@@ -1020,12 +1213,17 @@ function resolveExpr(e: RawExpr, ctx: Ctx): TExpr {
       const inner: Ty = left.ty.kind === "optional" ? left.ty.inner : left.ty;
       // The default shares the result type, so coerce a string literal to a
       // string-union enum (e.g. `availableLevels[0] ?? "off"`).
-      const right = coerceToTargetTy(resolveExpr(e.right, ctx), inner, ctx.typeDecls);
+      // A record or array literal default builds the left's type, not the enclosing function's return type.
+      const literal = e.right.kind === "record" || e.right.kind === "arrayLiteral";
+      const right = coerceToTargetTy(resolveExpr(e.right, literal ? { ...ctx, returnTy: inner } : ctx), inner, ctx.typeDecls);
       // `??` is only total when its default is: with a nullable right operand
       // (rule-chain style `ruleA(e) ?? ruleB(e) ?? null`), the result stays
       // optional — otherwise the enclosing chain level loses its optionality
       // and narrowing can't rewrite it.
-      const ty: Ty = right.ty.kind === "optional" ? right.ty : inner;
+      // `x ?? null` / `x ?? undefined` (null extracts as `undefined`) defaults to absence: the result is x's optional.
+      const absentDefault = e.right.kind === "var" && e.right.name === "undefined";
+      const ty: Ty = absentDefault ? { kind: "optional", inner }
+        : right.ty.kind === "optional" ? right.ty : inner;
       return { kind: "nullish", left, right, ty };
     }
 
@@ -1100,8 +1298,35 @@ function resolveExpr(e: RawExpr, ctx: Ctx): TExpr {
       // an outer Optional when looking at returnTy — `return {...} : null`
       // has ctx.returnTy = Option<T>, but the record literal's natural type is T.
       const returnTyUnwrapped = ctx.returnTy.kind === "optional" ? ctx.returnTy.inner : ctx.returnTy;
+      // A spread whose overrides change the record's type (`{ ...state, commands: state.commands ?? [] }` returned as
+      // `WithCommands<…>`, where commands becomes required) builds the target record: each field from an override or
+      // the spread, which is read once.
+      if (spread && ty.kind === "user" && returnTyUnwrapped.kind === "user" && !tyEqual(ty, returnTyUnwrapped)) {
+        const source = declOfKind(ctx.typeDecls, tyBaseName(ty.name), "record");
+        const target = declOfKind(ctx.typeDecls, tyBaseName(returnTyUnwrapped.name), "record");
+        const available = new Set([...(source?.fields ?? []).map(f => f.name), ...e.fields.map(f => f.name)]);
+        if (source?.fields && target?.fields && target !== source && target.fields.every(f => available.has(f.name) || f.type?.kind === "optional")) {
+          const input: TExpr = spread.kind === "var" ? spread : { kind: "var", name: freshName("_recordSource"), ty };
+          const fields = target.fields.map(f => {
+            const declTy = f.type!;
+            const override = e.fields.find(o => o.name === f.name);
+            const innerTy = declTy.kind === "optional" ? declTy.inner : declTy;
+            const value: TExpr = override
+              ? resolveExpr(override.value, { ...ctx, returnTy: innerTy.kind === "user" || innerTy.kind === "array" ? innerTy : { kind: "unknown" } })
+              : source.fields!.some(d => d.name === f.name)
+                ? { kind: "field", obj: input, field: f.name, ty: source.fields!.find(d => d.name === f.name)!.type! }
+                : { kind: "var", name: "undefined", ty: { kind: "void" } };
+            return { name: f.name, value: coerceToTargetTy(value, declTy, ctx.typeDecls) };
+          });
+          const record: TExpr = { kind: "record", spread: null, fields, ty: returnTyUnwrapped };
+          if (input === spread) return record;
+          const lambda: TExpr = { kind: "lambda", params: [{ name: (input as { name: string }).name, ty }],
+            body: [{ kind: "return", value: record }], ty: { kind: "fn", params: [ty], result: returnTyUnwrapped } };
+          return { kind: "call", fn: lambda, args: [spread], ty: returnTyUnwrapped, callKind: "pure" };
+        }
+      }
       const recordTy = ty.kind === "user" ? ty : returnTyUnwrapped.kind === "user" ? returnTyUnwrapped : null;
-      const decl = recordTy ? declOfKind(ctx.typeDecls, recordTy.name, "record") : undefined;
+      const decl = recordTy ? declOfKind(ctx.typeDecls, tyBaseName(recordTy.name), "record") : undefined;
       // Union-variant literal in union-typed context (a constructed IR node,
       // `{ kind: "if", … }: TStmt`): contextual field types come from the
       // variant the literal's discriminant field selects.
@@ -1147,7 +1372,11 @@ function resolveExpr(e: RawExpr, ctx: Ctx): TExpr {
     }
 
     case "recordMerge":
-      return resolveRecordMerge(e.base, e.override, ctx);
+      try {
+        return resolveRecordMerge(e.base, e.override, ctx);
+      } catch (err) {
+        throw locateError(err, { line: e.line });
+      }
 
     case "result":
       // \result desugars to a regular var so all the variable-narrowing
@@ -1228,7 +1457,7 @@ function resolveExpr(e: RawExpr, ctx: Ctx): TExpr {
       const lamTy: Ty = e.returnTsType
         ? { kind: "fn", params: params.map(p => p.ty), result: lambdaReturnTy }
         : { kind: "unknown" };
-      return { kind: "lambda", params, body, ty: lamTy };
+      return { kind: "lambda", params, body, ty: lamTy, ...(e.matchExpression ? { matchExpression: true } : {}) };
     }
 
     case "conditional": {
@@ -1257,6 +1486,8 @@ function resolveExpr(e: RawExpr, ctx: Ctx): TExpr {
           elseCtx = withEnv(elseCtx, extend(elseCtx.env, n.varName, n.innerTy));
         }
       }
+      const elsePaths = negatedPathPresences(cond);
+      if (elsePaths.length > 0) elseCtx = { ...elseCtx, narrowedPaths: [...elseCtx.narrowedPaths, ...elsePaths] };
       // Map-index narrowing: `k in m` in the cond narrows the then-branch; `!(k in m)`
       // narrows the else-branch. Parallel to the if-statement hook in resolveStmt.
       thenCtx = withInAtoms(thenCtx, extractInAtoms(cond));
@@ -1266,6 +1497,10 @@ function resolveExpr(e: RawExpr, ctx: Ctx): TExpr {
       let else_ = resolveExpr(e.else, elseCtx);
       then_ = coerceStr(then_, else_.ty);
       else_ = coerceStr(else_, then_.ty);
+      // Branches of two record types where one widens to the other (a record without an optional field, and the
+      // record with it): both are the wider one.
+      then_ = widenRecord(then_, else_.ty, ctx.typeDecls) ?? then_;
+      else_ = widenRecord(else_, then_.ty, ctx.typeDecls) ?? else_;
       const ty = conditionalResultTy(then_.ty, else_.ty);
       return { kind: "conditional", cond, then: then_, else: else_, ty };
     }
@@ -1298,8 +1533,24 @@ function resolveSpecs(specs: string[], ctx: Ctx): TExpr[] {
 }
 
 function splitConj(e: RawExpr): RawExpr[] {
-  if (e.kind === "binop" && e.op === "&&") return [...splitConj(e.left), ...splitConj(e.right)];
+  const leaves = conjuncts(e);
+  // A guard (`x != undefined`, `k in m`) narrows the conjuncts after it, so they stay one clause with it.
+  const guard = leaves.findIndex(isNarrowingGuard);
+  if (guard < 0 || guard === leaves.length - 1) return leaves;
+  const kept = leaves.slice(guard).reduce((left, right): RawExpr => ({ kind: "binop", op: "&&", left, right }));
+  return [...leaves.slice(0, guard), kept];
+}
+
+function conjuncts(e: RawExpr): RawExpr[] {
+  if (e.kind === "binop" && e.op === "&&") return [...conjuncts(e.left), ...conjuncts(e.right)];
   return [e];
+}
+
+function isNarrowingGuard(e: RawExpr): boolean {
+  if (e.kind !== "binop") return false;
+  if (e.op === "in") return true;
+  const undef = (x: RawExpr) => x.kind === "var" && x.name === "undefined";
+  return (e.op === "!=" || e.op === "!==") && (undef(e.left) || undef(e.right));
 }
 
 // ── Resolve statements ───────────────────────────────────────
@@ -1328,6 +1579,7 @@ function resolveBlock(stmts: RawStmt[], ctx: Ctx): TStmt[] {
         }
         const nv = negatedVariantCheck(typed.cond);
         if (nv) narrowedPaths = [...narrowedPaths, nv];
+        narrowedPaths = [...narrowedPaths, ...negatedPathPresences(typed.cond)];
       }
       // Map-index narrowing: `if (!(k in m)) return;` means `k in m` holds in rest.
       if (typed.kind === "if") {
@@ -1348,7 +1600,32 @@ function resolveBlock(stmts: RawStmt[], ctx: Ctx): TStmt[] {
   return result;
 }
 
+/** A resolution error names the source line of the statement it occurred in (innermost wins) and its function. */
+class ResolveLocationError extends Error {
+  constructor(message: string, readonly located: { line?: number; fn?: string }) { super(message); }
+}
+function locatedMessage(err: unknown): string {
+  return err instanceof Error ? (err instanceof ResolveLocationError ? err.message.replace(/^(?:\S+ )?line \d+: /, "") : err.message) : String(err);
+}
+function locateError(err: unknown, at: { line?: number; fn?: string }): ResolveLocationError {
+  const known = err instanceof ResolveLocationError ? err.located : {};
+  const located = { line: known.line ?? at.line, fn: known.fn ?? at.fn };
+  const where = [located.fn, located.line === undefined ? undefined : `line ${located.line}`].filter(Boolean).join(" ");
+  const message = locatedMessage(err);
+  const error = new ResolveLocationError(where ? `${where}: ${message}` : message, located);
+  if (err instanceof Error && err.stack) error.stack = err.stack;
+  return error;
+}
+
 function resolveStmt(s: RawStmt, ctx: Ctx): [TStmt, Env | null] {
+  try {
+    return resolveStmtAt(s, ctx);
+  } catch (err) {
+    throw locateError(err, { line: "line" in s && typeof s.line === "number" ? s.line : undefined });
+  }
+}
+
+function resolveStmtAt(s: RawStmt, ctx: Ctx): [TStmt, Env | null] {
   switch (s.kind) {
     case "let": {
       // No source annotation → infer type from initializer (resolved first).
@@ -1534,8 +1811,11 @@ function resolveStmt(s: RawStmt, ctx: Ctx): [TStmt, Env | null] {
 
     case "assert": {
       const specCtx = { ...ctx, inSpec: true };
-      const expr = resolveExpr(parseExpr(s.expr), specCtx);
-      return [{ kind: "assert", expr, assumed: s.assumed }, ctx.env];
+      const goal = parseExpr(s.expr);
+      const expr = resolveExpr(goal, specCtx);
+      if (s.witness === undefined) return [{ kind: "assert", expr, assumed: s.assumed }, ctx.env];
+      const witness = resolveExpr(witnessGoal(goal, parseExpr(s.witness), s.line), specCtx);
+      return [{ kind: "assert", expr, assumed: s.assumed, witness }, ctx.env];
     }
   }
 }
@@ -1599,6 +1879,19 @@ function collectCallsExpr(e: RawExpr, fns: Set<string>, out: Set<string>): void 
       collectCallsExpr(e.else, fns, out);
       return;
   }
+}
+
+/** `forall(i, A ==> exists(k, B)) by exists(k, C)` → `forall(i, A ==> exists(k, C))`: the pick resolves in the
+ *  goal's scope, so `i` and every name in A mean the same thing in both. */
+function witnessGoal(goal: RawExpr, pick: RawExpr, line: number): RawExpr {
+  const shape = `//@ assert ... by at line ${line}: expected forall(i, A ==> exists(k, B)) by exists(k, C)`;
+  if (goal.kind !== "forall" || goal.body.kind !== "binop" || goal.body.op !== "==>" || goal.body.right.kind !== "exists")
+    throw new Error(shape);
+  if (pick.kind !== "exists") throw new Error(shape);
+  const inner = goal.body.right;
+  if (pick.var !== inner.var || pick.varType !== inner.varType)
+    throw new Error(`${shape}; the pick binds ${pick.var}, the goal's exists binds ${inner.var}`);
+  return { ...goal, body: { ...goal.body, right: { ...inner, body: pick.body } } };
 }
 
 function collectCallsStmts(stmts: RawStmt[], fns: Set<string>, out: Set<string>): void {
@@ -1718,7 +2011,15 @@ function containsReturn(stmts: RawStmt[]): boolean {
 
 // ── Resolve function / module ────────────────────────────────
 
-function resolveFunction(
+function resolveFunction(...args: Parameters<typeof resolveFunctionAt>): TFunction {
+  try {
+    return resolveFunctionAt(...args);
+  } catch (err) {
+    throw locateError(err, { fn: args[0].name });
+  }
+}
+
+function resolveFunctionAt(
   fn: RawFunction, typeDecls: TypeDeclInfo[], pureFns: Set<string>,
   fnParams: Map<string, Ty[]> = new Map(), fnReturns: Map<string, Ty> = new Map(),
   externs: Map<string, ExternSignature> = new Map(),
@@ -1763,6 +2064,8 @@ function resolveFunction(
     decreases: fn.decreases ? resolveSpec(fn.decreases, requiresCtx) : null,
     isPure: opts?.forcePure !== undefined ? opts.forcePure : pureFns.has(fn.name),
     forcePure: fn.pure,
+    opaque: fn.opaque,
+    reveals: fn.reveals,
     autohavoc: fn.autohavoc,
     body: resolveBlock(fn.body, bodyCtx),
   };
@@ -1805,10 +2108,32 @@ function precomputeFieldTypesInner(typeDecls: TypeDeclInfo[]) {
   }
 }
 
+/**
+ * `//@ opaque` hides a pure function's body from every proof but its own contract lemma and the functions that
+ * `//@ reveal` it. Only a pure function can be opaque, and a reveal must name an opaque function of this module.
+ */
+function checkOpacity(functions: RawFunction[], pureFns: Set<string>): void {
+  const opaque = new Set(functions.filter(fn => fn.opaque).map(fn => fn.name));
+  for (const fn of functions) {
+    if (fn.opaque && !pureFns.has(fn.name)) throw new Error(`${fn.name}: //@ opaque applies only to a pure function`);
+    for (const name of fn.reveals) {
+      if (!/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(name)) throw new Error(`${fn.name}: //@ reveal takes one function name, not '${name}'`);
+      if (!opaque.has(name)) throw new Error(`${fn.name}: //@ reveal ${name} names no //@ opaque function in this module`);
+    }
+  }
+}
+
+/**
+ * Resolve raw source IR into typed IR.
+ *
+ * @since 0.1.0
+ * @category utilities
+ */
 export function resolveModule(raw: RawModule): TModule {
   _warnedRefEq.clear();
   precomputeFieldTypes(raw.typeDecls);
   const pureFns = computePureFns(raw.functions, raw.externs ?? []);
+  checkOpacity(raw.functions, pureFns);
   // Pre-compute function parameter and return types
   const fnParams = new Map<string, Ty[]>();
   const fnReturns = new Map<string, Ty>();
@@ -1829,7 +2154,12 @@ export function resolveModule(raw: RawModule): TModule {
     const params = ext.params.map(p => parseTsType(p.tsType));
     const returnTy = parseTsType(ext.returnType);
     externs.set(ext.qualified, { flat: ext.flat, params, returnTy, impure: ext.impure });
-    if (!ext.qualified.includes(".")) fnReturns.set(ext.qualified, returnTy);
+    // Its parameter types too, so an argument is coerced to its slot as for a local function (a `Pending[]` passed
+    // as a `Ref[]` to an imported proved function, fixtures/structural).
+    if (!ext.qualified.includes(".")) {
+      fnReturns.set(ext.qualified, returnTy);
+      if (!fnParams.has(ext.qualified)) fnParams.set(ext.qualified, params.map(p => expandAlias(p, raw.typeDecls)));
+    }
   }
   // Second pass: resolve the lifted `requires`/`ensures` strings in each
   // extern's own param scope. `\result` is in scope under `ensures`.
@@ -1841,12 +2171,13 @@ export function resolveModule(raw: RawModule): TModule {
     }
     const baseCtx: Ctx = { env, typeDecls: raw.typeDecls, overrides: new Map(), allowResult: false, returnTy: sig.returnTy, pureFns, fnParams, fnReturns, externs, inSpec: true, inLambda: false, narrowedPaths: [], narrowedIndices: [] };
     const ensuresCtx: Ctx = { ...baseCtx, env: extend(env, "\\result", sig.returnTy), allowResult: true };
-    const requires = ext.requires.map(s => {
-      try { return resolveSpec(s, baseCtx); } catch { return null; }
-    }).filter((e): e is TExpr => e !== null);
-    const ensures = ext.ensures.map(s => {
-      try { return resolveSpec(s, ensuresCtx); } catch { return null; }
-    }).filter((e): e is TExpr => e !== null);
+    // A clause that fails to resolve fails the module: dropping a precondition would turn the postconditions into
+    // axioms for every input.
+    const clause = (kind: "requires" | "ensures", ctx: Ctx) => (s: string): TExpr => {
+      try { return resolveSpec(s, ctx); } catch (err) { throw new Error(`extern ${ext.qualified}: //@ ${kind} ${s}: ${locatedMessage(err)}`); }
+    };
+    const requires = ext.requires.map(clause("requires", baseCtx));
+    const ensures = ext.ensures.map(clause("ensures", ensuresCtx));
     return {
       qualified: ext.qualified,
       flat: ext.flat,
@@ -1865,7 +2196,7 @@ export function resolveModule(raw: RawModule): TModule {
     // record literals on map-typed constants (e.g. `Record<string, number>`)
     // get their `ty` set to `map<...>` rather than `user("...")`.
     const valueCtx: Ctx = { ...emptyCtx, returnTy: ty };
-    const value = coerceToTargetTy(resolveExpr(c.value, valueCtx), ty, raw.typeDecls);
+    const value = c.value === null ? null : coerceToTargetTy(resolveExpr(c.value, valueCtx), ty, raw.typeDecls);
     return { name: c.name, ty, value };
   });
   const moduleConstants = new Map<string, Ty>(constants.map(c => [c.name, c.ty]));

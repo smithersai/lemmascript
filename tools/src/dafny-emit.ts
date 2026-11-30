@@ -1,15 +1,28 @@
 /**
  * Dafny emitter — IR → Dafny text.
+ *
+ * @since 0.1.0
  */
 
 import type { Expr, Stmt, Decl, Module, MatchPattern } from "./ir.js";
-import { exactIntegerLiteral, usesName, usesNameInDecl, usesNameInStmts } from "./ir.js";
+import { anyExpr, exactIntegerLiteral, usesName, usesNameInDecl, usesNameInStmts } from "./ir.js";
 import type { Ty } from "./typedir.js";
+import { parseTsType } from "./types.js";
 import { freshName, freshNameWhere, userNames } from "./names.js";
-import { renameFreeVar } from "./transform.js";
+import { renameFreeVar, replaceVar } from "./transform.js";
 import { DEFAULT_OPTIONS, resolveOptions, type LscOptions } from "./config.js";
+import { isRegexTestName, regexPreamble } from "./regex.js";
 
-/** Appended to a function's name for the lemma that carries its `//@ ensures`. */
+/** `reveal f();` for each opaque function a proof body may unfold (`//@ opaque`, `//@ reveal`). */
+function revealLines(names: string[]): string[] {
+  return names.map(name => `  reveal ${escapeName(name)}();`);
+}
+
+/** Appended to a function's name for the lemma that carries its `//@ ensures`.
+ *
+ * @since 0.1.0
+ * @category models
+ */
 export const ENSURES_LEMMA_SUFFIX = "_ensures";
 
 /** Fresh binder for a comprehension wrapping the given subexpressions: `base`
@@ -36,6 +49,24 @@ function comprehensionBinder(lam: Extract<Expr, { kind: "lambda" }>, value: Expr
 
 // ── Ty → Dafny type string ─────────────────────────────────
 
+/** A generic user type's arguments are TypeScript type text (`Returned<Model, number>`): each is emitted as a type,
+ *  so `number` is `int`. A name that is not one application (a union text, `A<X> | B`) is emitted as before. */
+function userTypeToDafny(name: string): string {
+  const open = name.indexOf("<");
+  if (open <= 0 || !name.endsWith(">")) return escapeName(name);
+  const args: string[] = [];
+  let depth = 0, start = open + 1;
+  for (let i = open + 1; i < name.length - 1; i++) {
+    const c = name[i];
+    if (c === "<" || c === "(" || c === "[" || c === "{") depth++;
+    else if (c === ">" || c === ")" || c === "]" || c === "}") { depth--; if (depth < 0) return escapeName(name); }
+    else if (c === "," && depth === 0) { args.push(name.slice(start, i).trim()); start = i + 1; }
+  }
+  if (depth !== 0) return escapeName(name);
+  args.push(name.slice(start, -1).trim());
+  return `${escapeName(name.slice(0, open))}<${args.map(a => tyToDafny(parseTsType(a))).join(", ")}>`;
+}
+
 function tyToDafny(ty: Ty): string {
   switch (ty.kind) {
     case "nat": return "nat";
@@ -49,7 +80,7 @@ function tyToDafny(ty: Ty): string {
     case "map": return `map<${tyToDafny(ty.key)}, ${tyToDafny(ty.value)}>`;
     case "set": return `set<${tyToDafny(ty.elem)}>`;
     case "optional": { needPreamble("OptionType"); return `Option<${tyToDafny(ty.inner)}>`; }
-    case "user": return escapeName(ty.name);
+    case "user": return userTypeToDafny(ty.name);
     case "fn": return `(${ty.params.map(tyToDafny).join(", ")}) -> ${tyToDafny(ty.result)}`;
     // Out-of-subset (`any`/`unknown`); opaque so real ops on it fail loudly
     // rather than silently verify as `int`. Mirrors the Lean backend's `_`.
@@ -66,7 +97,7 @@ const DAFNY_KEYWORDS = new Set([
   "if", "then", "else", "while", "for", "in",
   "match", "case", "return", "break", "continue",
   "requires", "ensures", "invariant", "decreases",
-  "forall", "exists", "old", "fresh", "allocated",
+  "forall", "exists", "old", "fresh", "allocated", "assigned", "hide", "ORDINAL",
   "true", "false", "null", /*"this",*/ "new",
   "datatype", "type", "const", "ghost", "static",
   "reads", "modifies", "assert", "assume", "print",
@@ -152,9 +183,35 @@ function resetDafnyNameCache(): void {
 /** Source-name → emitted-Dafny-name pairs from the most recent emitDafnyFile
  *  call (identity-mapped names included). Consumed by `lsc info --typed` so
  *  satellites (e.g. lemmascript-crosscheck) can address emitted declarations
- *  by their mangled names (`_Box` → `i_Box'`) without re-deriving the rules. */
+ *  by their mangled names (`_Box` → `i_Box'`) without re-deriving the rules.
+ *
+ * @since 0.1.0
+ * @category utilities
+ */
 export function emittedNameMap(): Map<string, string> {
   return new Map([..._generatedDafnyNames, ..._userDafnyNames]);
+}
+
+/** TypeScript keeps types and values apart, so a module may read a type `Act` (a string union) and a value `Act` (a
+ *  Foldkit command). Dafny has one namespace for both: a function, extern or constant whose name a type also declares
+ *  is emitted under a fresh name, at its declaration and at every reference (fixtures/update-returns/names.ts). Reset
+ *  per file. */
+let _valueRenames = new Map<string, string>();
+
+function collectValueRenames(decls: readonly { kind: string; name?: string }[]): void {
+  _valueRenames = new Map();
+  const typeKinds = new Set(["inductive", "structure", "type-alias", "opaque-type"]);
+  const typeNames = new Set(decls.filter(d => typeKinds.has(d.kind) && d.name !== undefined).map(d => d.name!));
+  for (const d of decls) {
+    if (typeKinds.has(d.kind) || d.name === undefined || !typeNames.has(d.name) || _valueRenames.has(d.name)) continue;
+    const emitted = freshDafnyName(`${escapeName(d.name)}_value`);
+    _takenDafnyNames.add(emitted);
+    _valueRenames.set(d.name, emitted);
+  }
+}
+
+function escapeValueName(name: string): string {
+  return _valueRenames.get(name) ?? escapeName(name);
 }
 
 function escapeName(name: string): string {
@@ -275,7 +332,7 @@ function wrapQuantifier(sub: Expr): string {
 
 function emitExpr(e: Expr): string {
   switch (e.kind) {
-    case "var": return e.name === "undefined" ? "None" : escapeName(e.name);
+    case "var": return e.name === "undefined" ? "None" : escapeValueName(e.name);
     case "num": return `${e.value}`;
     // Already canonical decimal; Dafny's `int` is mathematical, so no `n` suffix.
     case "bigint": return e.value;
@@ -331,11 +388,19 @@ function emitExpr(e: Expr): string {
         // No-arg slice is a full copy; Dafny seq is an immutable value type, so
         // the copy is just the seq itself (the idiom for "copy then mutate").
         if (e.method === "slice" && args.length === 0) return obj;
-        if (e.method === "slice" && args.length === 1) return `${obj}[${args[0]}..]`;
+        if (e.method === "slice" && args.length === 1) {
+          // Under `//@ safe-slice` a suffix clamps like JavaScript: past the end it is empty.
+          if (_useSafeSlice) {
+            needPreamble("SafeSlice");
+            return `SafeSlice(${obj}, ${args[0]}, |${obj}|)`;
+          }
+          return `${obj}[${args[0]}..]`;
+        }
         if (e.method === "slice" && args.length === 2) {
           // JS slice clamps both bounds; Dafny requires `0 <= lo <= hi <= |s|`.
           // Direct slice is default (matches existing case studies that wrote
-          // bounded calls). Files needing JS clamping opt in via `//@ safe-slice`.
+          // bounded calls). Files needing JS clamping opt in via `//@ safe-slice`, which
+          // also covers one-argument and string slices.
           if (_useSafeSlice) {
             needPreamble("SafeSlice");
             return `SafeSlice(${obj}, ${args[0]}, ${args[1]})`;
@@ -368,10 +433,12 @@ function emitExpr(e: Expr): string {
           const s = bind ? fresh("s_map", taken) : obj;
           const idx = fresh("i_map", n => taken(n) || n === s);
           let core: string;
-          if (lam.kind === "lambda" && lam.params.length === 1 &&
+          if (lam.kind === "lambda" && (lam.params.length === 1 || lam.params.length === 2) &&
               lam.body.length === 1 && lam.body[0].kind === "return") {
             const p = escapeName(lam.params[0].name);
-            core = `var ${p} := ${s}[${idx}]; ${emitExpr(lam.body[0].value)}`;
+            // JavaScript passes the element's index as the callback's second argument.
+            const index = lam.params.length === 2 ? ` var ${escapeName(lam.params[1].name)} := ${idx};` : "";
+            core = `var ${p} := ${s}[${idx}];${index} ${emitExpr(lam.body[0].value)}`;
           } else {
             core = `(${args[0]})(${s}[${idx}])`;
           }
@@ -407,6 +474,12 @@ function emitExpr(e: Expr): string {
         if (e.method === "findLastIndex") {
           needPreamble("SeqFindLastIndex");
           return `SeqFindLastIndex(${obj}, ${args[0]})`;
+        }
+        if (e.method === "flatMap" && args.length === 1) {
+          // Array-valued callbacks map in input order, then flatten one level. Reuse
+          // map's beta reduction, index binding and receiver/name hygiene.
+          needPreamble("SeqFlatten");
+          return `SeqFlatten(${emitExpr({ ...e, method: "map" })})`;
         }
         if (e.method === "flat" && args.length === 0) {
           needPreamble("SeqFlatten");
@@ -448,8 +521,19 @@ function emitExpr(e: Expr): string {
           }
           return `StringIndexOf(${obj}, ${args[0]})`;
         }
+        if (e.method === "lastIndexOf") {
+          // JavaScript's `fromIndex` argument would need its own clamping model; refuse it rather than drop it.
+          if (args.length !== 1) throw new Error("Unsupported Dafny method call: .lastIndexOf() with a position on string");
+          needPreamble("StringLastIndexOf");
+          return `StringLastIndexOf(${obj}, ${args[0]})`;
+        }
         if (e.method === "split")   { needPreamble("StringSplit"); return `StringSplit(${obj}, ${args[0]})`; }
         if (e.method === "slice") {
+          // `//@ safe-slice` gives strings the same JavaScript clamping as arrays, negative bounds included.
+          if (_useSafeSlice) {
+            needPreamble("SafeSlice");
+            return `SafeSlice(${obj}, ${args[0]}, ${args.length === 1 ? `|${obj}|` : args[1]})`;
+          }
           // JS negative index: arr.slice(0, -N) → arr[0..|arr|-N]. Transform
           // folds unary minus on a numeric literal into a negative `num` node,
           // but leaves a negated bigint structural — `exactIntegerLiteral`
@@ -480,8 +564,8 @@ function emitExpr(e: Expr): string {
         if (e.method === "trim")    { needPreamble("StringTrim"); return `StringTrim(${obj})`; }
         if (e.method === "trimEnd") { needPreamble("StringTrim"); return `StringTrimRight(${obj})`; }
         if (e.method === "trimStart") { needPreamble("StringTrim"); return `StringTrimLeft(${obj})`; }
-        if (e.method === "toLowerCase") { needPreamble("StringToLower"); return `StringToLower(${obj})`; }
-        if (e.method === "toUpperCase") { needPreamble("StringToUpper"); return `StringToUpper(${obj})`; }
+        if (e.method === "toLowerCase") { needPreamble("StringIsAscii"); needPreamble("StringToLower"); return `StringToLower(${obj})`; }
+        if (e.method === "toUpperCase") { needPreamble("StringIsAscii"); needPreamble("StringToUpper"); return `StringToUpper(${obj})`; }
         if (e.method === "includes") {
           needPreamble("StringIndexOf");
           if (args.length === 2) {
@@ -510,6 +594,7 @@ function emitExpr(e: Expr): string {
         }
         if (e.method === "set") return `${obj}[${args[0]} := ${args[1]}]`;
         if (e.method === "has") return `(${args[0]} in ${obj})`;
+        if (e.method === "keys" && args.length === 0) return `${obj}.Keys`;
         if (e.method === "delete") {
           // Minted comprehension binder: freshen so a user variable `k` in the
           // receiver or key isn't captured (`k != k` would delete nothing).
@@ -625,9 +710,12 @@ function emitExpr(e: Expr): string {
       if (e.fn === "MathAbs") needPreamble("MathAbs");
       if (e.fn === "MathMin") needPreamble("MathMin");
       if (e.fn === "MathMax") needPreamble("MathMax");
+      if (e.fn === "MathMinReal") needPreamble("MathMinReal");
+      if (e.fn === "MathMaxReal") needPreamble("MathMaxReal");
       if (e.fn === "MaxOfSeq") { needPreamble("MathMax"); needPreamble("MaxOfSeq"); }
       if (e.fn === "MinOfSeq") { needPreamble("MathMin"); needPreamble("MinOfSeq"); }
       if (e.fn === "Perm") needPreamble("Perm");
+      if (isRegexTestName(e.fn)) needPreamble("JsRegex");
       if (e.fn === "SetFromSeq") needPreamble("SetFromSeq");
       // A constructor application must spell the name the same way the
       // datatype declaration does — `dafnyCtorName`, not `escapeName`, since
@@ -643,7 +731,7 @@ function emitExpr(e: Expr): string {
           ? `${e.ctorOf}.${ctor}(${args.join(", ")})`
           : `${ctor}(${args.join(", ")})`;
       }
-      return `${escapeName(e.fn)}(${args.join(", ")})`;
+      return `${escapeValueName(e.fn)}(${args.join(", ")})`;
     }
 
     case "field": {
@@ -703,6 +791,10 @@ function emitExpr(e: Expr): string {
         if (e.ctor && matches.includes(e.ctor)) ctorName = e.ctor;
         else if (matches.length > 0) ctorName = matches[0];
         if (!ctorName) ctorName = _recordCtors.get(e.fields[0].name);
+      } else if (e.ctor && _structureDecls.get(e.ctor)?.every(f => f.type.kind === "optional")) {
+        // `{}` typed as a record whose fields are all optional, or that has none (a command's arguments): every field
+        // is None (fixtures/host-extern).
+        ctorName = e.ctor;
       }
       if (ctorName) {
         const structFields = _structureDecls.get(ctorName);
@@ -716,10 +808,10 @@ function emitExpr(e: Expr): string {
             if (sf.type.kind === "optional") { needPreamble("OptionType"); return "None"; }
             return `/* missing: ${sf.name} */`;
           });
-          return `${ctorName}(${vals.join(", ")})`;
+          return `${recordCtor(ctorName)}(${vals.join(", ")})`;
         }
         const vals = e.fields.map(f => emitExpr(f.value));
-        return `${ctorName}(${vals.join(", ")})`;
+        return `${recordCtor(ctorName)}(${vals.join(", ")})`;
       }
       if (e.fields.length === 0) return `map[]`;
       const vals = e.fields.map(f => emitExpr(f.value));
@@ -746,12 +838,110 @@ function emitExpr(e: Expr): string {
   }
 }
 
+// A pure function's contract lives on its companion lemma, which nothing calls, so a caller knew only the function's
+// body. Every call such a function receives where it is always evaluated (not under `&&`, `||`, `==>`, a branch, a
+// quantifier or a lambda) is now preceded by a call to its lemma, with the same arguments and preconditions: the
+// caller reasons from the contract, as it does for a method (`tests/contract-callers.test.ts`, fixture
+// `contract-callers.ts`).
+// Each def with a companion lemma: its parameters and preconditions, which guard the lemma's calls in a companion lemma.
+let _ensuresLemmas = new Map<string, { params: string[]; requires: Expr[] }>();
+// The def whose function body is being emitted: its own lemma names the function, so calling it there is a cycle.
+let _bodyOf: string | null = null;
+const SHORT_CIRCUIT = new Set(["&&", "||", "∧", "∨", "==>", "→"]);
+
+function contractCalls(e: Expr, out: Array<Expr & { kind: "app" }> = []): Array<Expr & { kind: "app" }> {
+  switch (e.kind) {
+    case "app":
+      for (const a of e.args) contractCalls(a, out);
+      if (e.ctorOf === undefined && _ensuresLemmas.has(e.fn) && e.fn !== _bodyOf) out.push(e);
+      break;
+    case "binop":
+      contractCalls(e.left, out);
+      if (!SHORT_CIRCUIT.has(e.op)) contractCalls(e.right, out);
+      break;
+    case "unop": case "toNat": case "toReal": contractCalls(e.expr, out); break;
+    case "field": contractCalls(e.obj, out); break;
+    case "index": contractCalls(e.arr, out); contractCalls(e.idx, out); break;
+    case "if": contractCalls(e.cond, out); break;
+    case "methodCall": contractCalls(e.obj, out); for (const a of e.args) contractCalls(a, out); break;
+    case "arrayLiteral": case "tupleLiteral": for (const a of e.elems) contractCalls(a, out); break;
+    case "record": if (e.spread) contractCalls(e.spread, out); for (const f of e.fields) contractCalls(f.value, out); break;
+    default: break;
+  }
+  return out;
+}
+
+/** The callee's preconditions at a call: each parameter replaced by its argument, all at once. */
+function callPreconditions(c: Expr & { kind: "app" }): Expr[] {
+  const callee = _ensuresLemmas.get(c.fn);
+  if (callee === undefined || callee.params.length !== c.args.length) return [];
+  const holder = (i: number): string => `\u0000arg${i}`;
+  return callee.requires.map(r => {
+    let x = callee.params.reduce((acc, p, i) => replaceVar(acc, p, { kind: "var", name: holder(i) }), r);
+    c.args.forEach((a, i) => { x = replaceVar(x, holder(i), a); });
+    return x;
+  });
+}
+
+/**
+ * The lemma calls that give `e`'s contract calls their contracts, one per line at `pad`. In a companion lemma
+ * (`guarded`) each call is a hint under its callee's preconditions: a failed call precondition would let Dafny assume
+ * that call's ensures and prove the lemma for a body outside its domain (`tests/contract-callers.test.ts`). The
+ * function's own body still checks those preconditions.
+ */
+function contractLemmaCalls(e: Expr, pad: string, guarded = false): string[] {
+  return contractCalls(e).map(c => {
+    const call = `${escapeGeneratedName(`${c.fn}${ENSURES_LEMMA_SUFFIX}`)}(${c.args.map(emitExpr).join(", ")});`;
+    const pre = guarded ? callPreconditions(c) : [];
+    return pre.length === 0 ? `${pad}${call}` : `${pad}if (${pre.map(emitExpr).join(" && ")}) { ${call} }`;
+  });
+}
+
+/**
+ * A companion lemma's body: the def body's branches as statements, each call's lemma called in place. A let's value is
+ * substituted rather than declared: a local `var` in the lemma cost Dafny the proof of `landedSha_ensures`, which the
+ * same call with its value inline keeps.
+ */
+function contractLemmaBody(e: Expr, indent: number, seen: ReadonlySet<string> = new Set()): string[] {
+  const pad = "  ".repeat(indent);
+  const known = new Set(seen);
+  // Each lemma call once on a path: a substituted value repeats its calls in the conditions and branches after it.
+  const fresh = (x: Expr) => contractLemmaCalls(x, pad, true).filter(line => {
+    if (known.has(line.trim())) return false;
+    known.add(line.trim());
+    return true;
+  });
+  switch (e.kind) {
+    case "let": {
+      const calls = fresh(e.value);
+      return [...calls, ...contractLemmaBody(replaceVar(e.body, e.name, e.value), indent, known)];
+    }
+    case "if": {
+      const calls = fresh(e.cond);
+      const then = contractLemmaBody(e.then, indent + 1, known), otherwise = contractLemmaBody(e.else, indent + 1, known);
+      if (then.length === 0 && otherwise.length === 0) return calls;
+      return [...calls, `${pad}if ${emitExpr(e.cond)} {`, ...then, `${pad}} else {`, ...otherwise, `${pad}}`];
+    }
+    case "match": return fresh(e.scrutinee);
+    case "binop": {
+      // `a && b`, `a ==> b` and `a || b` evaluate `b` only when `a` holds (fails): its calls' lemmas go under that guard.
+      if (!SHORT_CIRCUIT.has(e.op)) return fresh(e);
+      const calls = fresh(e.left);
+      const right = contractLemmaBody(e.right, indent + 1, known);
+      if (right.length === 0) return calls;
+      const guard = mapOp(e.op) === "||" ? `!(${emitExpr(e.left)})` : emitExpr(e.left);
+      return [...calls, `${pad}if ${guard} {`, ...right, `${pad}}`];
+    }
+    default: return fresh(e);
+  }
+}
+
 /** Emit a pure expression with indentation for if/match/let. */
 function emitPureExpr(e: Expr, indent: number): string {
   const pad = "  ".repeat(indent);
   switch (e.kind) {
     case "if":
-      return `${pad}if ${emitExpr(e.cond)} then\n${emitPureExpr(e.then, indent + 1)}\n${pad}else\n${emitPureExpr(e.else, indent + 1)}`;
+      return [...contractLemmaCalls(e.cond, pad), `${pad}if ${emitExpr(e.cond)} then\n${emitPureExpr(e.then, indent + 1)}\n${pad}else\n${emitPureExpr(e.else, indent + 1)}`].join("\n");
     case "match": {
       const scrut = emitScrutinee(e.scrutinee);
       const lines = [`${pad}match ${scrut} {`];
@@ -763,19 +953,276 @@ function emitPureExpr(e: Expr, indent: number): string {
       return lines.join("\n");
     }
     case "let":
-      return `${pad}var ${escapeName(e.name)} := ${emitExpr(e.value)};\n${emitPureExpr(e.body, indent)}`;
+      return [...contractLemmaCalls(e.value, pad), `${pad}var ${escapeName(e.name)} := ${emitExpr(e.value)};`, emitPureExpr(e.body, indent)].join("\n");
     default:
-      return `${pad}${emitExpr(e)}`;
+      return [...contractLemmaCalls(e, pad), `${pad}${emitExpr(e)}`].join("\n");
   }
 }
 
 // ── Statement emission ──────────────────────────────────────
+
+// ── Witness assertions ──────────────────────────────────────
+//
+// `//@ assert forall(i, A ==> exists(k, B)) by exists(k, C)`. Z3 cannot use a forall-exists fact for an identical
+// goal: it skolemizes the negated goal to i0, whose terms in B sit only under k's binder, so nothing triggers the fact
+// (apps/vibelang/verify/bugs/forall-exists-witness.dfy). The emitter names the quantifier's body `A ==> exists k :: B`
+// as a predicate over its free variables; a negated goal is then the ground atom `!P(.., i0, ..)`, which triggers the
+// fact. The method's requires and ensures whose bodies are the same formula up to their free variables use the same
+// predicate, so the postcondition follows and a pick taken from a precondition finds it. Each named quantifier keeps
+// its index terms `X[i]` as alternative triggers, so callers still instantiate it from their own ground terms.
+
+/** `forall i :: A ==> exists k :: B` as range A and exists `k :: B`, or null for any other shape. */
+function witnessShape(e: Expr): { i: string; iTy: Ty; range: Expr[]; k: string; kTy: Ty; body: Expr } | null {
+  if (e.kind !== "forall") return null;
+  let range: Expr[];
+  let inner: Expr;
+  if (e.body.kind === "implies") { range = e.body.premises; inner = e.body.conclusion; }
+  else if (e.body.kind === "binop" && e.body.op === "==>") { range = [e.body.left]; inner = e.body.right; }
+  else return null;
+  if (inner.kind !== "exists" || inner.body.kind === "exists" || range.length === 0) return null;
+  return { i: e.var, iTy: e.type, range, k: inner.var, kTy: inner.type, body: inner.body };
+}
+
+/** Free variables of `e` in first-occurrence order, or null when `e` has a form this walk does not cover. */
+function freeVars(e: Expr): string[] | null {
+  const out: string[] = [];
+  const walk = (x: Expr, bound: ReadonlySet<string>): boolean => {
+    const all = (xs: Expr[]) => xs.every(y => walk(y, bound));
+    switch (x.kind) {
+      case "var":
+        if (x.name !== "undefined" && !bound.has(x.name) && !out.includes(x.name)) out.push(x.name);
+        return true;
+      case "num": case "bigint": case "bool": case "str": case "emptyMap": case "emptySet": case "havoc": case "default":
+        return true;
+      case "constructor": case "app": return all(x.args);
+      case "binop": return all([x.left, x.right]);
+      case "unop": case "toNat": case "toReal": return walk(x.expr, bound);
+      case "field": case "tupleProj": return walk(x.obj, bound);
+      case "index": return all([x.arr, x.idx]);
+      case "tupleLiteral": case "arrayLiteral": return all(x.elems);
+      case "record": return (x.spread === null || walk(x.spread, bound)) && all(x.fields.map(f => f.value));
+      case "mapLiteral": return all(x.entries.flatMap(m => [m.key, m.value]));
+      case "methodCall": return all([x.obj, ...x.args]);
+      case "if": return all([x.cond, x.then, x.else]);
+      case "implies": return all([...x.premises, x.conclusion]);
+      case "forall": case "exists": return walk(x.body, new Set([...bound, x.var]));
+      case "let": return walk(x.value, bound) && walk(x.body, new Set([...bound, x.name]));
+      case "lambda": case "match": return false;
+    }
+  };
+  return walk(e, new Set()) ? out : null;
+}
+
+interface WitnessPredicate {
+  name: string;
+  /** Free variables of the named body, in parameter order, and of its `exists` part, aligned with `existsKey`. */
+  bodyVars: string[];
+  existsVars: string[];
+  existsKey: string;
+  fromRequires: boolean;
+}
+interface WitnessContext {
+  /** Types of the method's parameters, `\result` and body locals; a name bound at two types is absent. */
+  types: Map<string, Ty>;
+  /** Canonical body text → predicate. */
+  predicates: Map<string, WitnessPredicate>;
+  /** Canonical bodies of the witness goals, and canonical `exists` parts of their picks. */
+  goals: Set<string>;
+  picks: Set<string>;
+  decls: string[];
+  method: string;
+}
+let _witness: WitnessContext | null = null;
+
+function forEachAssert(stmts: Stmt[], f: (s: Stmt & { kind: "assert" }) => void): void {
+  for (const s of stmts) {
+    switch (s.kind) {
+      case "assert": f(s); break;
+      case "if": forEachAssert(s.then, f); forEachAssert(s.else, f); break;
+      case "while": case "forin": forEachAssert(s.body, f); break;
+      case "match": for (const a of s.arms) forEachAssert(a.body, f); break;
+    }
+  }
+}
+
+function localTypes(stmts: Stmt[], types: Map<string, Ty>, conflicts: Set<string>): void {
+  const bind = (name: string, ty: Ty) => {
+    const prior = types.get(name);
+    if (prior !== undefined && tyToDafny(prior) !== tyToDafny(ty)) conflicts.add(name);
+    types.set(name, ty);
+  };
+  for (const s of stmts) {
+    switch (s.kind) {
+      case "let": case "ghostLet": bind(s.name, s.type); break;
+      case "if": localTypes(s.then, types, conflicts); localTypes(s.else, types, conflicts); break;
+      case "while": localTypes(s.body, types, conflicts); break;
+      case "forin": bind(s.idx, { kind: "int" }); localTypes(s.body, types, conflicts); break;
+      case "match": for (const a of s.arms) localTypes(a.body, types, conflicts); break;
+    }
+  }
+}
+
+/** `e` with its free variables renamed in order of occurrence, as a key that includes their types. `bound` gives
+ *  the types of variables a surrounding quantifier binds. */
+function canonical(e: Expr, bound: ReadonlyMap<string, Ty>): { key: string; params: string; body: Expr; vars: string[] } | null {
+  const ctx = _witness;
+  if (ctx === null) return null;
+  const vars = freeVars(e);
+  if (vars === null) return null;
+  const tys: Ty[] = [];
+  for (const v of vars) {
+    const ty = bound.get(v) ?? ctx.types.get(v);
+    if (ty === undefined) return null;
+    tys.push(ty);
+  }
+  let body = e;
+  const tmp = vars.map((_, n) => `_lscWitnessTmp${n}`);
+  const final = vars.map((_, n) => `_lscW${n}`);
+  vars.forEach((v, n) => { body = renameFreeVar(body, v, tmp[n]); });
+  tmp.forEach((t, n) => { body = renameFreeVar(body, t, final[n]); });
+  const params = final.map((p, n) => `${escapeName(p)}: ${tyToDafny(tys[n])}`).join(", ");
+  return { key: `${params} | ${emitExpr(body)}`, params, body, vars };
+}
+
+function canonicalParts(e: Expr & { kind: "forall" }) {
+  const shape = witnessShape(e);
+  if (shape === null) return null;
+  const bound = new Map([[e.var, e.type]]);
+  const body = canonical(e.body, bound);
+  const ex = canonical({ kind: "exists", var: shape.k, type: shape.kTy, body: shape.body }, bound);
+  return body === null || ex === null ? null : { body, ex };
+}
+
+/** `X[i]` terms of a quantifier body over i, whose X uses only the body's free variables. */
+function indexTriggers(e: Expr & { kind: "forall" }, vars: string[]): string[] {
+  const terms: string[] = [];
+  anyExpr(e.body, x => {
+    const idx = x.kind === "index" && x.idx.kind === "toNat" ? x.idx.expr : x.kind === "index" ? x.idx : null;
+    if (x.kind === "index" && idx !== null && idx.kind === "var" && idx.name === e.var) {
+      const arrVars = freeVars(x.arr);
+      if (arrVars !== null && !arrVars.includes(e.var) && arrVars.every(v => vars.includes(v))) {
+        const t = emitExpr(x);
+        if (!terms.includes(t)) terms.push(t);
+      }
+    }
+    return false;
+  });
+  return terms;
+}
+
+/** The predicate naming a forall-exists clause or goal: created for a goal, or for a contract clause whose body is
+ *  a goal's or whose `exists` part is a pick's. Null for anything else. */
+function witnessPredicate(e: Expr, origin: "goal" | "requires" | "ensures"): { call: string; triggers: string } | null {
+  const ctx = _witness;
+  if (ctx === null || e.kind !== "forall") return null;
+  const c = canonicalParts(e);
+  if (c === null) return null;
+  const wanted = ctx.goals.has(c.body.key) || (origin === "requires" && ctx.picks.has(c.ex.key));
+  if (!wanted) return null;
+  let p = ctx.predicates.get(c.body.key);
+  if (p === undefined) {
+    const name = escapeGeneratedName(`LscExists_${ctx.method}_${ctx.predicates.size}`);
+    p = { name, bodyVars: c.body.vars, existsVars: c.ex.vars, existsKey: c.ex.key, fromRequires: false };
+    ctx.predicates.set(c.body.key, p);
+    ctx.decls.push(`predicate ${name}(${c.body.params})\n{\n  ${emitExpr(c.body.body)}\n}`);
+  }
+  if (origin === "requires") p.fromRequires = true;
+  const call = `${p.name}(${c.body.vars.map(escapeName).join(", ")})`;
+  const triggers = [call, ...indexTriggers(e, c.body.vars)].map(t => `{:trigger ${t}}`).join(" ");
+  return { call, triggers };
+}
+
+/** A precondition predicate whose `exists` part is the pick's, applied to the pick's variables: asserting it
+ *  instantiates the precondition at this i. Null when no precondition has the pick's `exists` part. */
+function pickFromRequires(pick: Expr & { kind: "forall" }): string | null {
+  const ctx = _witness;
+  if (ctx === null) return null;
+  const c = canonicalParts(pick);
+  if (c === null) return null;
+  for (const p of ctx.predicates.values()) {
+    if (!p.fromRequires || p.existsKey !== c.ex.key) continue;
+    const args = p.bodyVars.map(v => p.existsVars.indexOf(v));
+    if (args.some(n => n < 0)) continue;
+    return `${p.name}(${args.map(n => escapeName(c.ex.vars[n])).join(", ")})`;
+  }
+  return null;
+}
+
+/** A contract clause: a witness-named forall-exists, or the clause as written. */
+function emitContract(e: Expr, origin: "requires" | "ensures"): string {
+  const p = witnessPredicate(e, origin);
+  if (p === null || e.kind !== "forall") return emitExpr(e);
+  const ty = tyToDafny(e.type);
+  return `forall ${escapeName(e.var)}${ty === "string" ? "" : `: ${ty}`} ${p.triggers} :: ${p.call}`;
+}
+
+/** Set up witness naming for a method whose body holds a `by` assertion; null when it holds none. */
+function witnessContext(name: string, params: { name: string; type: Ty }[], returnType: Ty, requires: Expr[],
+                        ensures: Expr[], body: Stmt[]): WitnessContext | null {
+  const goals: (Stmt & { kind: "assert" })[] = [];
+  forEachAssert(body, s => { if (s.witness !== undefined) goals.push(s); });
+  if (goals.length === 0) return null;
+  const types = new Map<string, Ty>();
+  const conflicts = new Set<string>();
+  for (const p of params) types.set(p.name, p.type);
+  types.set("\\result", returnType);
+  localTypes(body, types, conflicts);
+  for (const n of conflicts) types.delete(n);
+  const ctx: WitnessContext = { types, predicates: new Map(), goals: new Set(), picks: new Set(), decls: [], method: name };
+  _witness = ctx;
+  for (const g of goals) {
+    const goal = g.expr.kind === "forall" ? canonicalParts(g.expr) : null;
+    const pick = g.witness!.kind === "forall" ? canonicalParts(g.witness!) : null;
+    if (goal === null || pick === null)
+      throw new Error(`//@ assert ... by in ${name}: every free variable of the goal must be a parameter, local or \\result`);
+    ctx.goals.add(goal.body.key);
+    ctx.picks.add(pick.ex.key);
+  }
+  return ctx;
+}
+
+/** `//@ assert forall(i, A ==> exists(k, B)) by exists(k, C)`: a forall statement fixes i, picks k from C and checks
+ *  B for it; the closing assert restates the goal in its named form for the code after it. */
+function emitWitnessAssert(goal: Expr, witness: Expr, pad: string): string {
+  const g = witnessShape(goal);
+  const w = witnessShape(witness);
+  if (g === null || w === null || g.i !== w.i || g.k !== w.k || g.range.length !== w.range.length ||
+      g.range.some((r, n) => emitExpr(r) !== emitExpr(w.range[n])))
+    throw new Error("//@ assert ... by: expected forall(i, A ==> exists(k, B)) by exists(k, C)");
+  if (_witness === null) throw new Error("//@ assert ... by: supported in methods only");
+  const named = witnessPredicate(goal, "goal")!;
+  const pick = witness.kind === "forall" ? pickFromRequires(witness) : null;
+  const ann = (ty: Ty) => { const d = tyToDafny(ty); return d === "string" ? "" : `: ${d}`; };
+  const i = escapeName(g.i);
+  const k = escapeName(g.k);
+  return [
+    `${pad}forall ${i}${ann(g.iTy)}`,
+    `${pad}  ensures ${named.call}`,
+    `${pad}{`,
+    `${pad}  if ${g.range.map(wrapQuantifier).join(" && ")} {`,
+    ...(pick !== null ? [`${pad}    assert ${pick};`] : []),
+    `${pad}    var ${k}${ann(g.kTy)} :| ${emitExpr(w.body)};`,
+    `${pad}    assert ${emitExpr(g.body)};`,
+    `${pad}  }`,
+    `${pad}}`,
+    `${pad}assert forall ${i}${ann(g.iTy)} ${named.triggers} :: ${named.call};`,
+  ].join("\n");
+}
 
 function emitStmts(stmts: Stmt[], indent: number): string {
   return stmts.map(s => emitStmt(s, indent)).join("\n");
 }
 
 function emitStmt(s: Stmt, indent: number): string {
+  const pad = "  ".repeat(indent);
+  if (s.kind === "let" || s.kind === "assign" || s.kind === "return" || s.kind === "bind" || s.kind === "let-bind") {
+    const calls = contractLemmaCalls(s.value, pad);
+    if (calls.length > 0) return [...calls, emitStmtOnly(s, indent)].join("\n");
+  }
+  return emitStmtOnly(s, indent);
+}
+
+function emitStmtOnly(s: Stmt, indent: number): string {
   const pad = "  ".repeat(indent);
   switch (s.kind) {
     case "let":
@@ -798,6 +1245,7 @@ function emitStmt(s: Stmt, indent: number): string {
     case "ghostAssign":
       return `${pad}${escapeName(s.target)} := ${emitExpr(s.value)};`;
     case "assert":
+      if (s.witness !== undefined) return emitWitnessAssert(s.expr, s.witness, pad);
       return `${pad}${s.assumed ? "assume {:axiom}" : "assert"} ${emitExpr(s.expr)};`;
     case "bind":
       // Monadic bind shouldn't appear in Dafny mode, emit as regular assign
@@ -912,21 +1360,30 @@ function emitDecl(d: Decl): string {
 
     case "def": {
       const tp = d.typeParams.length > 0 ? `<${d.typeParams.join(", ")}>` : "";
-      const lines = [`function ${escapeName(d.name)}${tp}(${paramList(d.params)}): ${tyToDafny(d.returnType)}`];
+      const lines = [`${d.opaque ? "opaque " : ""}function ${escapeValueName(d.name)}${tp}(${paramList(d.params)}): ${tyToDafny(d.returnType)}`];
       for (const r of d.requires) lines.push(`  requires ${emitExpr(r)}`);
+      // An opaque function's callers reason from its contract, so a non-recursive one carries it on the function,
+      // proved there against the body. A recursive contract names the function again and would instantiate without
+      // bound, so it stays on the companion lemma.
+      const contractOnFunction = d.opaque === true && d.decreases === null;
+      if (contractOnFunction) for (const e of d.ensures) lines.push(`  ensures ${emitExpr(e)}`);
       if (d.decreases) lines.push(`  decreases ${emitExpr(d.decreases)}`);
       lines.push(`{`);
-      lines.push(emitPureExpr(d.body, 1));
+      _bodyOf = d.name;
+      try { lines.push(emitPureExpr(d.body, 1)); } finally { _bodyOf = null; }
       lines.push(`}`);
       // Companion lemma for ensures (proof target for LLM)
-      if (d.ensures.length > 0) {
+      if (d.ensures.length > 0 && !contractOnFunction) {
         // Strip constraints like (==) from type params — ghost lemmas don't need them
         const lemmaTP = d.typeParams.length > 0 ? `<${d.typeParams.map(t => t.replace(/\(.*\)/, '')).join(", ")}>` : "";
         lines.push("");
         lines.push(`lemma ${escapeGeneratedName(`${d.name}${ENSURES_LEMMA_SUFFIX}`)}${lemmaTP}(${paramList(d.params)})`);
         for (const r of d.requires) lines.push(`  requires ${emitExpr(r)}`);
         for (const e of d.ensures) lines.push(`  ensures ${emitExpr(e)}`);
+        if (d.decreases) lines.push(`  decreases ${emitExpr(d.decreases)}`);
         lines.push(`{`);
+        lines.push(...revealLines([...(d.opaque ? [d.name] : []), ...(d.reveals ?? [])]));
+        lines.push(...contractLemmaBody(d.body, 1));
         lines.push(`}`);
       }
       return lines.join("\n");
@@ -934,12 +1391,13 @@ function emitDecl(d: Decl): string {
 
     case "def-by-method": {
       const tp = d.typeParams.length > 0 ? `<${d.typeParams.join(", ")}>` : "";
-      const lines = [`function ${escapeName(d.name)}${tp}(${paramList(d.params)}): ${tyToDafny(d.returnType)}`];
+      const lines = [`function ${escapeValueName(d.name)}${tp}(${paramList(d.params)}): ${tyToDafny(d.returnType)}`];
       for (const r of d.requires) lines.push(`  requires ${emitExpr(r)}`);
       if (d.decreases) lines.push(`  decreases ${emitExpr(d.decreases)}`);
       lines.push(`{`);
       lines.push(`}`);
       lines.push(`by method {`);
+      lines.push(...revealLines(d.reveals ?? []));
       lines.push(emitStmts(d.methodBody, 1));
       lines.push(`}`);
       return lines.join("\n");
@@ -947,14 +1405,20 @@ function emitDecl(d: Decl): string {
 
     case "method": {
       const tp = d.typeParams.length > 0 ? `<${d.typeParams.join(", ")}>` : "";
-      const lines = [methodHeader(`method ${escapeName(d.name)}${tp}`, d.params, d.returnType, d)];
-      for (const r of d.requires) lines.push(`  requires ${emitExpr(r)}`);
-      for (const e of d.ensures) lines.push(`  ensures ${emitExpr(e)}`);
-      if (d.decreases) lines.push(`  decreases ${emitExpr(d.decreases)}`);
-      lines.push(`{`);
-      lines.push(emitStmts(d.body, 1));
-      lines.push(`}`);
-      return lines.join("\n");
+      const lines = [methodHeader(`method ${escapeValueName(d.name)}${tp}`, d.params, d.returnType, d)];
+      const witness = witnessContext(d.name, d.params, d.returnType, d.requires, d.ensures, d.body);
+      try {
+        for (const r of d.requires) lines.push(`  requires ${emitContract(r, "requires")}`);
+        for (const e of d.ensures) lines.push(`  ensures ${emitContract(e, "ensures")}`);
+        if (d.decreases) lines.push(`  decreases ${emitExpr(d.decreases)}`);
+        lines.push(`{`);
+        lines.push(...revealLines(d.reveals ?? []));
+        lines.push(emitStmts(d.body, 1));
+        lines.push(`}`);
+      } finally {
+        _witness = null;
+      }
+      return [...(witness?.decls ?? []), lines.join("\n")].join("\n\n");
     }
 
     case "class": {
@@ -976,7 +1440,9 @@ function emitDecl(d: Decl): string {
     }
 
     case "const": {
-      return `const ${escapeName(d.name)}: ${tyToDafny(d.type)} := ${emitExpr(d.value)}`;
+      // Declared without a value: Dafny's constant of a nonempty type with an arbitrary, fixed value.
+      if (d.value === null) return `const ${escapeValueName(d.name)}: ${tyToDafny(d.type)}`;
+      return `const ${escapeValueName(d.name)}: ${tyToDafny(d.type)} := ${emitExpr(d.value)}`;
     }
 
     case "extern": {
@@ -988,14 +1454,14 @@ function emitDecl(d: Decl): string {
       if (d.impure) {
         const scope = { requires: d.requires, ensures: d.ensures, body: [] as Stmt[] };
         const lines = [methodHeader(
-          `method {:axiom} ${escapeName(d.name)}${tp}`,
+          `method {:axiom} ${escapeValueName(d.name)}${tp}`,
           d.params, d.returnType, scope, true,
         )];
         for (const r of d.requires) lines.push(`  requires ${emitExpr(r)}`);
         for (const e of d.ensures) lines.push(`  ensures ${emitExpr(e)}`);
         return lines.join("\n");
       }
-      const lines = [`function {:axiom} ${escapeName(d.name)}${tp}(${paramList(d.params)}): ${tyToDafny(d.returnType)}`];
+      const lines = [`function {:axiom} ${escapeValueName(d.name)}${tp}(${paramList(d.params)}): ${tyToDafny(d.returnType)}`];
       for (const r of d.requires) lines.push(`  requires ${emitExpr(r)}`);
       for (const e of d.ensures) lines.push(`  ensures ${emitExpr(e)}`);
       return lines.join("\n");
@@ -1106,6 +1572,8 @@ const SEQ_FILTER_SOME = `function SeqFilterSome<T>(xs: seq<Option<T>>): seq<T>
 const SEQ_FILTER = `function SeqFilter<T(!new)>(p: T -> bool, xs: seq<T>): seq<T>
   ensures |SeqFilter(p, xs)| <= |xs|
   ensures forall x :: x in SeqFilter(p, xs) <==> x in xs && p(x)
+  // By index too: Dafny does not connect \`r[i]\` to the membership clause unaided. Proved from the body, not assumed.
+  ensures forall i :: 0 <= i < |SeqFilter(p, xs)| ==> p(SeqFilter(p, xs)[i]) && SeqFilter(p, xs)[i] in xs
   decreases |xs|
 {
   if |xs| == 0 then []
@@ -1212,7 +1680,7 @@ const SEQ_FIND_LAST = `function SeqFindLast<T>(s: seq<T>, p: T -> bool): Option<
   else SeqFindLast(s[..|s|-1], p)
 }`;
 
-const SEQ_FLATTEN = `function SeqFlatten<T>(s: seq<seq<T>>): seq<T>
+const SEQ_FLATTEN = `function {:fuel 3} SeqFlatten<T>(s: seq<seq<T>>): seq<T>
   decreases |s|
 {
   if |s| == 0 then []
@@ -1238,6 +1706,10 @@ const SAFE_SLICE = `function NormalizeSliceIndex(n: nat, i: int): int
 
 function SafeSlice<T>(s: seq<T>, lo: int, hi: int): seq<T>
   ensures |SafeSlice(s, lo, hi)| <= |s|
+  ensures 0 <= lo <= hi <= |s| ==> SafeSlice(s, lo, hi) == s[lo..hi]
+  ensures 0 <= lo <= hi <= |s| ==> |SafeSlice(s, lo, hi)| == hi - lo
+  ensures 0 <= lo <= hi <= |s| ==> forall i {:trigger s[i]} :: lo <= i < hi ==> SafeSlice(s, lo, hi)[i - lo] == s[i]
+  ensures lo >= |s| ==> SafeSlice(s, lo, hi) == []
 {
   var lo' := NormalizeSliceIndex(|s|, lo);
   var hi' := NormalizeSliceIndex(|s|, hi);
@@ -1289,6 +1761,33 @@ function StringIndexOfFromN(s: string, sub: string, from: nat): int
   else StringIndexOfFromN(s, sub, from + 1)
 }`;
 
+// `s.lastIndexOf(sub)`: the last position where `sub` starts, or -1; an empty `sub` is found at |s|, as in JavaScript.
+// The "no later match" clause quantifies over both slice bounds so that its trigger, `s[i..j]`, has no arithmetic
+// and matches a caller's `s[i..i + |sub|]`; for a one-unit `sub` it is also stated per unit, which a caller's
+// `s.charCodeAt(i)` reaches.
+const STRING_LAST_INDEX_OF = `function StringLastIndexOf(s: string, sub: string): int
+  ensures StringLastIndexOf(s, sub) == -1
+       || (0 <= StringLastIndexOf(s, sub) <= |s| - |sub| && s[StringLastIndexOf(s, sub)..StringLastIndexOf(s, sub) + |sub|] == sub)
+  ensures forall i, j {:trigger s[i..j]} :: StringLastIndexOf(s, sub) < i && j == i + |sub| && j <= |s| ==> s[i..j] != sub
+  ensures |sub| == 1 ==> forall i {:trigger s[i]} :: StringLastIndexOf(s, sub) < i < |s| ==> s[i] != sub[0]
+{
+  StringLastIndexOfFrom(s, sub, |s| - |sub|)
+}
+
+function StringLastIndexOfFrom(s: string, sub: string, from: int): int
+  requires from <= |s| - |sub|
+  decreases if from < 0 then 0 else from + 1
+  ensures StringLastIndexOfFrom(s, sub, from) == -1
+       || (0 <= StringLastIndexOfFrom(s, sub, from) <= from
+           && s[StringLastIndexOfFrom(s, sub, from)..StringLastIndexOfFrom(s, sub, from) + |sub|] == sub)
+  ensures forall i, j {:trigger s[i..j]} :: StringLastIndexOfFrom(s, sub, from) < i <= from && j == i + |sub| ==> s[i..j] != sub
+  ensures |sub| == 1 ==> forall i {:trigger s[i]} :: StringLastIndexOfFrom(s, sub, from) < i <= from ==> s[i] != sub[0]
+{
+  if from < 0 then -1
+  else if s[from..from + |sub|] == sub then from
+  else (assert |sub| == 1 ==> s[from..from + 1] == [s[from]]; StringLastIndexOfFrom(s, sub, from - 1))
+}`;
+
 // `s.split(d)` in TS returns a non-empty sequence of segments. Modeled here as
 // an axiom — defining it recursively would force StringIndexOf to grow ensures
 // clauses that callers don't need. The two ensures cover what verification
@@ -1305,15 +1804,18 @@ const STRING_SPLIT = `function {:axiom} StringSplit(s: string, d: string): seq<s
 // is the soundness condition — cmp must be a total preorder, otherwise no sorted
 // permutation exists and the axiom would be vacuous. Callers discharge it (e.g.
 // `(a,b) => a.k - b.k` is total + transitive by linear arithmetic).
+// Membership in both directions follows from the multiset clause; Dafny does not derive it unaided, so it is stated.
 // Bare `.sort()`: permutation only, no sortedness (JS default order is type-dependent).
 const SEQ_SORT = `function {:axiom} SeqSort<T(==,!new)>(s: seq<T>): seq<T>
   ensures multiset(SeqSort(s)) == multiset(s)
+  ensures forall x: T :: x in SeqSort(s) <==> x in s
   ensures |SeqSort(s)| == |s|`;
 
 const SEQ_SORT_BY = `function {:axiom} SeqSortBy<T(==,!new)>(s: seq<T>, cmp: (T, T) -> int): seq<T>
   requires forall a: T, b: T :: cmp(a, b) <= 0 || cmp(b, a) <= 0
   requires forall a: T, b: T, c: T :: cmp(a, b) <= 0 && cmp(b, c) <= 0 ==> cmp(a, c) <= 0
   ensures multiset(SeqSortBy(s, cmp)) == multiset(s)
+  ensures forall x: T :: x in SeqSortBy(s, cmp) <==> x in s
   ensures |SeqSortBy(s, cmp)| == |s|
   ensures forall i: int, j: int :: 0 <= i <= j < |SeqSortBy(s, cmp)| ==> cmp(SeqSortBy(s, cmp)[i], SeqSortBy(s, cmp)[j]) <= 0`;
 
@@ -1363,27 +1865,42 @@ function StringTrim(s: string): string
 // `unicode-scalar` profile verifies under: byte-identical to what was always emitted.
 const STRING_TRIM_SCALAR = STRING_TRIM.replace(/\\u([0-9A-F]{4})/g, "\\U{$1}");
 
-const STRING_TO_LOWER = `function StringToLower(s: string): string
-  ensures |StringToLower(s)| == |s|
+// JavaScript's toLowerCase and toUpperCase apply Unicode's full case mappings: "\u03A3" lowers to "\u03C3", "\u0130"
+// lowers to two code units, "\u00DF" uppers to "SS". Mapping only ASCII letters, as these helpers once did, proved
+// false claims about non-ASCII text. The models are axioms exact on ASCII strings, where JavaScript maps A-Z and a-z
+// only, unit for unit, and say nothing about any other string.
+const STRING_IS_ASCII = `predicate StringIsAscii(s: string)
+{
+  forall i :: 0 <= i < |s| ==> (s[i] as int) < 128
+}`;
+
+const STRING_TO_LOWER = `function AsciiToLower(s: string): string
+  ensures |AsciiToLower(s)| == |s|
   decreases |s|
 {
   if |s| == 0 then ""
   else
     var c := s[0];
     var lower := if 'A' <= c <= 'Z' then (c - 'A' + 'a') as char else c;
-    [lower] + StringToLower(s[1..])
-}`;
+    [lower] + AsciiToLower(s[1..])
+}
 
-const STRING_TO_UPPER = `function StringToUpper(s: string): string
-  ensures |StringToUpper(s)| == |s|
+function {:axiom} StringToLower(s: string): string
+  ensures StringIsAscii(s) ==> StringToLower(s) == AsciiToLower(s)`;
+
+const STRING_TO_UPPER = `function AsciiToUpper(s: string): string
+  ensures |AsciiToUpper(s)| == |s|
   decreases |s|
 {
   if |s| == 0 then ""
   else
     var c := s[0];
     var upper := if 'a' <= c <= 'z' then (c - 'a' + 'A') as char else c;
-    [upper] + StringToUpper(s[1..])
-}`;
+    [upper] + AsciiToUpper(s[1..])
+}
+
+function {:axiom} StringToUpper(s: string): string
+  ensures StringIsAscii(s) ==> StringToUpper(s) == AsciiToUpper(s)`;
 
 // `String.fromCharCode(n)` — the inverse of `s.charCodeAt(i)`'s `(s[i] as int)`
 // in the UTF-16 code-unit model selected by dafny-commands.ts. LemmaScript
@@ -1417,6 +1934,8 @@ const STRING_REPEAT = `function StringRepeat(s: string, n: int): string
 
 const MATH_MIN = `function MathMin(a: int, b: int): int { if a <= b then a else b }`;
 const MATH_MAX = `function MathMax(a: int, b: int): int { if a >= b then a else b }`;
+const MATH_MIN_REAL = `function MathMinReal(a: real, b: real): real { if a <= b then a else b }`;
+const MATH_MAX_REAL = `function MathMaxReal(a: real, b: real): real { if a >= b then a else b }`;
 
 const MAX_OF_SEQ = `function MaxOfSeq(s: seq<int>): int
   requires |s| > 0
@@ -1538,6 +2057,7 @@ const PREAMBLE_CODE: [string, string | (() => string)][] = [
   ["SeqJoin", SEQ_JOIN],
   ["SafeSlice", SAFE_SLICE],
   ["StringIndexOf", STRING_INDEX_OF],
+  ["StringLastIndexOf", STRING_LAST_INDEX_OF],
   ["StringSearchPosition", STRING_SEARCH_POSITION],
   ["StringStartsWithAt", STRING_STARTS_WITH_AT],
   ["StringEndsWithAt", STRING_ENDS_WITH_AT],
@@ -1545,6 +2065,7 @@ const PREAMBLE_CODE: [string, string | (() => string)][] = [
   ["SeqSort", SEQ_SORT],
   ["SeqSortBy", SEQ_SORT_BY],
   ["StringTrim", () => isUtf16() ? STRING_TRIM : STRING_TRIM_SCALAR],
+  ["StringIsAscii", STRING_IS_ASCII],
   ["StringToLower", STRING_TO_LOWER],
   ["StringToUpper", STRING_TO_UPPER],
   ["StringFromCharCode", () => isUtf16() ? STRING_FROM_CHAR_CODE : STRING_FROM_CHAR_CODE_SCALAR],
@@ -1554,9 +2075,12 @@ const PREAMBLE_CODE: [string, string | (() => string)][] = [
   ["MathAbs", MATH_ABS],
   ["MathMin", MATH_MIN],
   ["MathMax", MATH_MAX],
+  ["MathMinReal", MATH_MIN_REAL],
+  ["MathMaxReal", MATH_MAX_REAL],
   ["MaxOfSeq", MAX_OF_SEQ],
   ["MinOfSeq", MIN_OF_SEQ],
   ["Perm", PERM],
+  ["JsRegex", () => regexPreamble()],
   ["SetFromSeq", SET_FROM_SEQ],
 ];
 
@@ -1564,6 +2088,9 @@ const PREAMBLE_CODE: [string, string | (() => string)][] = [
  * The names of the functions, predicates, lemmas and methods declared in Dafny
  * `text`, in order: a declaration starts its line, may carry modifiers
  * (`ghost`, `opaque`, …) and attributes (`{:axiom}`), and is never in a comment.
+ *
+ * @since 0.1.0
+ * @category utilities
  */
 export function declaredNames(text: string): string[] {
   const declaration = /^\s*(?:(?:ghost|opaque|static|twostate|least|greatest)\s+)*(?:function|predicate|lemma|method)(?:\s+\{:[^}]*\})*\s+([A-Za-z_][A-Za-z0-9_]*)/gm;
@@ -1574,6 +2101,9 @@ export function declaredNames(text: string): string[] {
  * Every function, predicate, lemma and method the preambles declare, so tools reading
  * Dafny results can tell lsc's own helpers from the user's members. The
  * profile-dependent entries only change literals, so either variant gives the same names.
+ *
+ * @since 0.1.0
+ * @category models
  */
 export const DAFNY_HELPER_NAMES: ReadonlySet<string> = new Set(
   PREAMBLE_CODE.flatMap(([, code]) => declaredNames(typeof code === "function" ? code() : code)),
@@ -1601,6 +2131,10 @@ function buildRecordCtorMap(decls: Decl[]) {
     if (d.kind === "structure") {
       _declaredTypes.add(d.name);
       _structureDecls.set(d.name, d.fields);
+      // A record's constructor shares Dafny's constructor namespace too: a record named like a union member
+      // (`Issues` beside `IssueKind`'s `Issues`) makes both ambiguous (fixtures/record-ctor-clash.ts).
+      if (ctorSeen.has(d.name)) _ambiguousCtors.add(d.name);
+      ctorSeen.add(d.name);
       if (d.fields.length > 0) _recordCtors.set(d.fields[0].name, d.name);
     }
     if (d.kind === "inductive") {
@@ -1651,16 +2185,25 @@ function resolveTy(ty: Ty): Ty {
  *  "spec-pure", discriminated-union tags), which may contain characters no
  *  TS identifier has; map those to `_` before the ordinary escaping. A
  *  collision after mapping fails loudly in Dafny (duplicate constructor)
- *  rather than silently merging. */
+ *  rather than silently merging. The empty string has no characters to map,
+ *  so it gets a name of its own. */
 function dafnyCtorName(name: string): string {
+  if (name === "") return "empty_string";
   return escapeName(name.replace(/[^A-Za-z0-9_'?]/g, "_"));
+}
+
+/** A record's constructor, qualified by its datatype when another datatype has a constructor of that name. */
+function recordCtor(name: string): string {
+  return _ambiguousCtors.has(name) ? `${escapeName(name)}.${name}` : name;
 }
 
 function qualifyCtor(name: string, type?: string): string {
   const rawName = name.replace(/^\./, "");
   // hasOwn: a ctor literally named "constructor" (the IR's own Expr variant)
   // must not hit Object.prototype.constructor through the bare index.
-  const mapped = (Object.hasOwn(CTOR_MAP, rawName) ? CTOR_MAP[rawName] : undefined) ?? dafnyCtorName(rawName);
+  // A user datatype may declare a constructor spelled "none"; only Option's are renamed.
+  const optionCtor = type === undefined || type === "Option";
+  const mapped = (optionCtor && Object.hasOwn(CTOR_MAP, rawName) ? CTOR_MAP[rawName] : undefined) ?? dafnyCtorName(rawName);
   if (type) return `${type}.${mapped}`;
   return mapped;
 }
@@ -1682,6 +2225,12 @@ function translatePattern(p: MatchPattern): string {
 }
 
 
+/**
+ * Render a backend IR module as Dafny source with the resolved options.
+ *
+ * @since 0.1.0
+ * @category utilities
+ */
 export function emitDafnyFile(file: Module, tsFileName?: string, options: LscOptions = DEFAULT_OPTIONS): string {
   // Programmatic callers share the CLI's compatibility checks.
   options = resolveOptions(options, tsFileName ?? "Dafny emission");
@@ -1689,10 +2238,14 @@ export function emitDafnyFile(file: Module, tsFileName?: string, options: LscOpt
   _stringSemantics = options["string-semantics"];
   _dafnyLibrary = options["dafny-library"];
   resetDafnyNameCache();
+  collectValueRenames(file.decls as readonly { kind: string; name?: string }[]);
   buildRecordCtorMap(file.decls);
   _neededPreambles.clear();
   _havocedTypeNames.clear();
   collectHavocedTypeNames(file.decls, _havocedTypeNames);
+  _ensuresLemmas = new Map(file.decls.flatMap(d => d.kind === "namespace" ? d.decls : [d])
+    .filter((d): d is Decl & { kind: "def" } => d.kind === "def" && d.ensures.length > 0 && !(d.opaque === true && d.decreases === null))
+    .map(d => [d.name, { params: d.params.map(p => p.name), requires: d.requires }]));
 
   // Track successfully emitted pure defs — method wrappers are only
   // skipped when the corresponding pure def was actually emitted.

@@ -12,7 +12,10 @@
  *   5. if c then true else false  →  c
  *
  * Statement-level rule 1 also handles match-statement on m.get.
+ *
+ * @since 0.1.0
  */
+
 import type { Expr, Stmt, Decl, Module, MatchArm, StmtMatchArm, MatchPattern } from "./ir.js";
 import { patternCtor, patternBinders, usesName, usesNameInStmts } from "./ir.js";
 
@@ -204,7 +207,7 @@ const STMT_RULES = [ruleMatchOnMapGetStmt];
 
 /** Pair rule: let x = m.get(k); match x { Some(v) => sb, None => nb }
  *  → if k in m { var v := m[k]; sb } else { nb }
- *  Requires x not referenced in any stmt after the match. Bind v once instead
+ *  Requires x not referenced in either arm or any stmt after the match. Bind v once instead
  *  of substituting, to preserve semantics under mutation of m. */
 function tryLetMatchOnMapGet(s1: Stmt, s2: Stmt, restStmts: Stmt[]): Stmt | null {
   if (s1.kind !== "let" || s1.mutable) return null;
@@ -215,7 +218,9 @@ function tryLetMatchOnMapGet(s1: Stmt, s2: Stmt, restStmts: Stmt[]): Stmt | null
   if (!matchOnX) return null;
   const arms = getSomeNoneArms(s2.arms);
   if (!arms) return null;
+  // x must not appear after the match or in either arm (otherwise the binding is needed)
   if (usesNameInStmts(restStmts, s1.name)) return null;
+  if (usesNameInStmts(arms.someArm.body, s1.name) || usesNameInStmts(arms.noneArm.body, s1.name)) return null;
   const idx: Expr = { kind: "index", arr: get.obj, idx: get.key };
   const valTy = get.objTy.kind === "map" ? get.objTy.value : { kind: "unknown" as const };
   const someBody: Stmt[] = arms.binder
@@ -341,12 +346,18 @@ function rewriteChildrenStmt(s: Stmt): Stmt {
     case "forin": return { ...s, bound: re(s.bound), invariants: s.invariants.map(re), body: rs(s.body) };
     case "ghostLet": return { ...s, value: re(s.value) };
     case "ghostAssign": return { ...s, value: re(s.value) };
-    case "assert": return { ...s, expr: re(s.expr) };
+    case "assert": return { ...s, expr: re(s.expr), ...(s.witness ? { witness: re(s.witness) } : {}) };
   }
 }
 
 // ── Module entry ────────────────────────────────────────────
 
+/**
+ * Apply backend-specific local simplifications to an IR module.
+ *
+ * @since 0.1.0
+ * @category utilities
+ */
 export function peepholeModule(mod: Module, backend: "lean" | "dafny" = "dafny"): Module {
   EXPR_RULES = backend === "dafny" ? [...MAP_GET_RULES, ...BOOL_RULES] : MAP_GET_RULES;
   return { ...mod, decls: mod.decls.map(peepholeDecl) };
@@ -368,7 +379,7 @@ function peepholeDecl(d: Decl): Decl {
         decreases: d.decreases ? peepholeExpr(d.decreases) : null };
     case "namespace": return { ...d, decls: d.decls.map(peepholeDecl) };
     case "class": return { ...d, methods: d.methods.map(m => peepholeDecl(m) as typeof m) };
-    case "const": return { ...d, value: peepholeExpr(d.value) };
+    case "const": return { ...d, value: d.value === null ? null : peepholeExpr(d.value) };
     case "inductive":
     case "structure":
     case "type-alias":

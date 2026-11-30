@@ -16,11 +16,14 @@
  * assumes nothing about a havoc'd value — so this can only make a proof FAIL
  * (false positive), never spuriously pass. It uses havoc, never assume.
  * (Trust boundary: a real sink hidden inside an unmodellable call is invisible;
- * sinks must be the declared/annotated externs.)
+ * sinks must be the declared/annotated externs. A declared sink inside a
+ * callback of an unmodellable call fails generation.)
  *
  * It runs after narrow, so any legitimate optional (`?.`, `??` on an
  * optional-typed value) is already a `someMatch`; a `nullish`/`optChain` that
  * survives to here is unmodellable and gets havoc'd.
+ *
+ * @since 0.1.0
  */
 
 import type { TExpr, TStmt, TModule } from "./typedir.js";
@@ -84,6 +87,7 @@ function forEachChildExpr(e: TExpr, f: (c: TExpr) => void): void {
     case "nullish": f(e.left); f(e.right); return;
     case "forall": case "exists": f(e.body); return;
     case "someMatch": f(e.scrutinee); f(e.someBody); f(e.noneBody); return;
+    case "let": f(e.value); f(e.body); return;
     case "tagMatch": f(e.scrutinee); e.cases.forEach(c => f(c.body)); if (e.fallthrough) f(e.fallthrough); return;
     case "lambda": e.body.forEach(s => forEachChildExprInStmt(s, f)); return;
   }
@@ -95,7 +99,7 @@ function forEachChildExprInStmt(s: TStmt, f: (c: TExpr) => void): void {
     case "assign": case "ghostAssign": f(s.value); return;
     case "return": f(s.value); return;
     case "expr": f(s.expr); return;
-    case "assert": f(s.expr); return;
+    case "assert": f(s.expr); if (s.witness) f(s.witness); return;
     case "if": f(s.cond); s.then.forEach(st => forEachChildExprInStmt(st, f)); s.else.forEach(st => forEachChildExprInStmt(st, f)); return;
     case "while": f(s.cond); s.body.forEach(st => forEachChildExprInStmt(st, f)); return;
     case "forof": f(s.iterable); s.body.forEach(st => forEachChildExprInStmt(st, f)); return;
@@ -209,19 +213,45 @@ function collectOpaqueCalls(stmts: TStmt[], locals: Set<string>): string[] {
   return [...found].sort();
 }
 
-/** Outermost contracted calls inside `e`'s subtree (excluding `e` itself, which
- *  is the havoc'd wrapper). Does not descend into lambdas — a sink there would
- *  reference the lambda's binder and can't be hoisted to the enclosing scope. */
-function collectSinks(e: TExpr): TExpr[] {
-  const out: TExpr[] = [];
+/** Name of the first contracted call anywhere in `e`, including nested lambdas. */
+function guardedCallIn(e: TExpr): string | null {
+  const name = calleeName(e);
+  if (name && _guarded.has(name)) return name;
+  let found: string | null = null;
+  forEachChildExpr(e, c => { found ??= guardedCallIn(c); });
+  return found;
+}
+
+/** Outermost contracted calls in `e`'s subtree, including `e` itself: a
+ *  contracted call whose own result is unknown is havoc'd too, and its call
+ *  must survive. A sink inside a lambda references the lambda's binder and
+ *  can't be hoisted to the enclosing scope, and havocing the call that owns
+ *  the lambda would erase its precondition, so generation fails. */
+function collectSinks(e: TExpr): Extract<TExpr, { kind: "call" }>[] {
+  const out: Extract<TExpr, { kind: "call" }>[] = [];
   const walk = (n: TExpr): void => {
-    if (n.kind === "lambda") return;
+    if (n.kind === "lambda") {
+      const sink = guardedCallIn(n);
+      if (sink) throw new Error(`autohavoc: contracted call ${sink} inside a callback of an unmodellable call would go unchecked; call it outside the callback`);
+      return;
+    }
     const name = calleeName(n);
-    if (name && _guarded.has(name)) { out.push(n); return; }  // outermost: don't descend
+    if (n.kind === "call" && name && _guarded.has(name)) { out.push(n); return; }  // outermost: don't descend
     forEachChildExpr(n, walk);
   };
-  forEachChildExpr(e, walk);
+  walk(e);
   return out;
+}
+
+/** Hoist each contracted call in `e` as a discard statement. The call itself
+ *  is kept even when its result is unknown (only that result is abstracted);
+ *  its callee and arguments are rewritten as usual. */
+function hoistSinks(e: TExpr, hoisted: TStmt[]): void {
+  for (const sink of collectSinks(e)) {
+    const fn = rewriteExpr(sink.fn, hoisted);
+    const args = sink.args.map(a => rewriteExpr(a, hoisted));
+    hoisted.push({ kind: "expr", expr: { ...sink, fn, args } });
+  }
 }
 
 // ── rewrite ──────────────────────────────────────────────────
@@ -233,9 +263,7 @@ function rewriteExpr(e: TExpr, hoisted: TStmt[]): TExpr {
     // Preserve any contracted call nested inside the discarded value so its
     // precondition is still checked. transform lowers the `expr` discard to
     // `var _ := call(...)` (and lifts any havoc'd args), so we lean on it.
-    for (const sink of collectSinks(e)) {
-      hoisted.push({ kind: "expr", expr: rewriteExpr(sink, hoisted) });
-    }
+    hoistSinks(e, hoisted);
     return { kind: "havoc", ty: e.ty };
   }
   switch (e.kind) {
@@ -253,6 +281,7 @@ function rewriteExpr(e: TExpr, hoisted: TStmt[]): TExpr {
     case "nullish": return { ...e, left: rewriteExpr(e.left, hoisted), right: rewriteExpr(e.right, hoisted) };
     case "forall": case "exists": return { ...e, body: rewriteExpr(e.body, hoisted) };
     case "someMatch": return { ...e, scrutinee: rewriteExpr(e.scrutinee, hoisted), someBody: rewriteExpr(e.someBody, hoisted), noneBody: rewriteExpr(e.noneBody, hoisted) };
+    case "let": return { ...e, value: rewriteExpr(e.value, hoisted), body: rewriteExpr(e.body, hoisted) };
     case "tagMatch": return { ...e, scrutinee: rewriteExpr(e.scrutinee, hoisted),
       cases: e.cases.map(c => ({ ...c, body: rewriteExpr(c.body, hoisted) })),
       fallthrough: e.fallthrough ? rewriteExpr(e.fallthrough, hoisted) : null };
@@ -270,9 +299,7 @@ function rewriteExpr(e: TExpr, hoisted: TStmt[]): TExpr {
  *  condition are still hoisted. */
 function rewriteCond(e: TExpr, hoisted: TStmt[]): TExpr {
   if (containsBad(e)) {
-    for (const sink of collectSinks(e)) {
-      hoisted.push({ kind: "expr", expr: rewriteExpr(sink, hoisted) });
-    }
+    hoistSinks(e, hoisted);
     return { kind: "havoc", ty: { kind: "bool" } };
   }
   return rewriteExpr(e, hoisted);
@@ -286,9 +313,7 @@ function rewriteStmts(stmts: TStmt[]): TStmt[] {
     // preserve any contracted call nested inside it.
     if (s.kind === "expr" && mustHavoc(s.expr)) {
       const h: TStmt[] = [];
-      for (const sink of collectSinks(s.expr)) {
-        h.push({ kind: "expr", expr: rewriteExpr(sink, h) });
-      }
+      hoistSinks(s.expr, h);
       out.push(...h);
       continue;
     }
@@ -307,7 +332,7 @@ function rewriteStmt(s: TStmt): TStmt[] {
     case "ghostAssign": { const value = rw(s.value); return [...h, { ...s, value }]; }
     case "return": { const value = rw(s.value); return [...h, { ...s, value }]; }
     case "expr": { const expr = rw(s.expr); return [...h, { ...s, expr }]; }
-    case "assert": { const expr = rw(s.expr); return [...h, { ...s, expr }]; }
+    case "assert": { const expr = rw(s.expr); const witness = s.witness ? rw(s.witness) : undefined; return [...h, { ...s, expr, ...(witness ? { witness } : {}) }]; }
     case "if": { const cond = rewriteCond(s.cond, h); return [...h, { ...s, cond, then: rewriteStmts(s.then), else: rewriteStmts(s.else) }]; }
     case "while": { const cond = rewriteCond(s.cond, h); return [...h, { ...s, cond, body: rewriteStmts(s.body) }]; }
     case "forof": { const iterable = rw(s.iterable); return [...h, { ...s, iterable, body: rewriteStmts(s.body) }]; }
@@ -339,7 +364,11 @@ function bodyHasHavoc(stmts: TStmt[]): boolean {
 /** Apply the auto-havoc abstraction to functions opted in via `//@ autohavoc`
  *  (file-level or per-function). A no-op when nothing is annotated. When any
  *  function opts in, also drop module constants whose initializer is
- *  unmodellable (e.g. `const fs = require("fs")` pulled in by reachability). */
+ *  unmodellable (e.g. `const fs = require("fs")` pulled in by reachability).
+ *
+ * @since 0.1.0
+ * @category utilities
+ */
 export function autoHavocModule(mod: TModule): TModule {
   if (!mod.functions.some(f => f.autohavoc)) return mod;
   // Names of calls carrying a `//@ requires` precondition — these must never be
@@ -352,7 +381,7 @@ export function autoHavocModule(mod: TModule): TModule {
   for (const e of mod.externs) { _known.add(e.qualified); _known.add(e.flat); }
   return {
     ...mod,
-    constants: mod.constants.filter(c => !containsBad(c.value)),
+    constants: mod.constants.filter(c => c.value === null || !containsBad(c.value)),
     functions: mod.functions.map(f => {
       if (!f.autohavoc) return f;
       // Completeness transparency: surface the opaque external calls this pass

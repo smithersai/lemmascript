@@ -3,33 +3,70 @@
  *
  * Single source of truth for type-related decisions.
  * The transform phase imports this.
+ *
+ * @since 0.1.0
  */
 
 // ── Type info extracted from TS ──────────────────────────────
 
+/**
+ * Source field name, TypeScript type text, and optional resolved type.
+ *
+ * @since 0.1.0
+ * @category models
+ */
 export interface FieldInfo {
   name: string;
   tsType: string;
   type?: Ty;     // pre-computed Ty — populated by resolveModule, avoids re-parsing tsType
+  /** An inline string-literal union field (`pane: "closed" | "max"`), read as `string` until `unifyLiteralUnions`
+   *  names it: its members, sorted. */
+  literalValues?: string[];
+  /** What an `Option` None in this field says about the own property, for `{ ...base, ...override }`: `"required"`, the
+   *  key is always present (a None is a present `null` or `undefined`); `"absent-only"`, an optional key whose value
+   *  excludes `undefined` (under `exactOptionalPropertyTypes`) and `null`, so a None is an absent key. Unset: a None may
+   *  be either, which the model cannot tell apart. */
+  presence?: "required" | "absent-only";
 }
 
+/**
+ * Discriminated-union variant and its fields.
+ *
+ * @since 0.1.0
+ * @category models
+ */
 export interface VariantInfo {
   name: string;
   fields: FieldInfo[];
 }
 
+/**
+ * Discriminated-union metadata and its variants.
+ *
+ * @since 0.1.0
+ * @category models
+ */
 export interface UnionTypeInfo {
   name: string;
   discriminant: string;
   variants: VariantInfo[];
 }
 
+/**
+ * Source type-declaration metadata.
+ *
+ * @since 0.1.0
+ * @category models
+ */
 export interface TypeDeclInfo {
   name: string;
   typeParams?: string[];
   kind: "string-union" | "discriminated-union" | "record" | "alias" | "opaque";
   /** For string unions: the literal values */
   values?: string[];
+  /** For a string union whose members another string union of this module already has: that union's name. It is
+   *  emitted as a synonym of it, so one TypeScript type is one backend type (`unifyLiteralUnions`). */
+  sameAs?: string;
   /** For discriminated unions: the discriminant field and variants */
   discriminant?: string;
   variants?: VariantInfo[];
@@ -56,6 +93,12 @@ import type { Project as TsProject, SourceFile, TypeNode } from "ts-morph";
  */
 let _synthFile: SourceFile | null = null;
 
+/**
+ * Initialize the synthetic source file used to parse type text.
+ *
+ * @since 0.1.0
+ * @category utilities
+ */
 export function initTypeParser(project: TsProject): void {
   _synthFile = project.createSourceFile("__lsc_type_parse__.ts", "", { overwrite: true });
 }
@@ -67,6 +110,12 @@ function synthFile(): SourceFile {
   return _synthFile;
 }
 
+/**
+ * Parse TypeScript type text with the configured type parser.
+ *
+ * @since 0.1.0
+ * @category utilities
+ */
 export function parseTsType(tsType: string): Ty {
   const sf = synthFile();
   sf.replaceWithText(`type __t = ${tsType};`);
@@ -190,7 +239,11 @@ function tyFromTypeNode(tn: TypeNode): Ty {
 }
 
 /** Render a Ty in LemmaScript canonical syntax — backend-neutral, side-effect-free.
- *  Used by `lsc info` for the signature field of `foo.ts.json`. */
+ *  Used by `lsc info` for the signature field of `foo.ts.json`.
+ *
+ * @since 0.1.0
+ * @category utilities
+ */
 export function tyToCanonical(ty: Ty): string {
   switch (ty.kind) {
     case "bool":   return "bool";

@@ -3,6 +3,8 @@
  *
  * Consumes resolved types and classifications.
  * No type lookups, no string parsing, no re-inference.
+ *
+ * @since 0.1.0
  */
 
 import type { TExpr, TStmt, TFunction, TModule, Ty } from "./typedir.js";
@@ -14,7 +16,7 @@ import { parseTsType } from "./types.js";
 import { freshName } from "./names.js";
 import { builtinSpec } from "./builtins.js";
 import { isFalsyCapableTy } from "./condition-facts.js";
-import { declOf, declOfKind, declOfTy, unionDeclOfTy, declWithVariant, tyBaseName } from "./typedecls.js";
+import { declOf, declOfKind, declOfTy, unionDeclOfTy, declWithVariant, hasEmptyStringMember, tyBaseName } from "./typedecls.js";
 
 // ── Generic IR walkers ──────────────────────────────────────
 
@@ -75,10 +77,11 @@ function mapStmt(s: Stmt, f: (e: Expr) => Expr | null): Stmt {
     case "forin": return { ...s, bound: r(s.bound), invariants: s.invariants.map(r), body: s.body.map(t => mapStmt(t, f)) };
     case "ghostLet": return { ...s, value: r(s.value) };
     case "ghostAssign": return { ...s, value: r(s.value) };
-    case "assert": return { ...s, expr: r(s.expr) };
+    case "assert": return { ...s, expr: r(s.expr), ...(s.witness ? { witness: r(s.witness) } : {}) };
   }
 }
 
+const varE = (name: string): Expr => ({ kind: "var", name });
 /** Rename free occurrences of `from` to `to`, stopping at every construct that
  *  rebinds `from` — lambda params, `let`/`let-bind`/`ghostLet` (shadows the
  *  rest of the block), `match` arm patterns, `forall`/`exists`, and `for-in`
@@ -86,8 +89,11 @@ function mapStmt(s: Stmt, f: (e: Expr) => Expr | null): Stmt {
  *  own binding untouched. `mapExpr` doesn't descend into lambda bodies, so this
  *  walks them by hand — statement binders are tracked only at that body's top
  *  level, which is enough for the sole caller (dafny-emit's
- *  `comprehensionBinder`). TODO: generalize if more callers need this. */
-const varE = (name: string): Expr => ({ kind: "var", name });
+ *  `comprehensionBinder`). TODO: generalize if more callers need this.
+ *
+ * @since 0.1.0
+ * @category utilities
+ */
 export function renameFreeVar(e: Expr, from: string, to: string): Expr {
   const f = (x: Expr): Expr | null => {
     if (x.kind === "var") return x.name === from ? { ...x, name: to } : x;
@@ -140,6 +146,7 @@ function mapTExpr(e: TExpr, f: (e: TExpr) => TExpr | null): TExpr {
         : s) };
     case "nullish": return { ...e, left: r(e.left), right: r(e.right) };
     case "someMatch": return { ...e, scrutinee: r(e.scrutinee), someBody: r(e.someBody), noneBody: r(e.noneBody) };
+    case "let": return { ...e, value: r(e.value), body: r(e.body) };
     case "tagMatch": return { ...e, scrutinee: r(e.scrutinee),
       cases: e.cases.map(c => ({ ...c, body: r(c.body) })),
       fallthrough: e.fallthrough ? r(e.fallthrough) : null };
@@ -159,12 +166,15 @@ function mapTStmt(s: TStmt, f: (e: TExpr) => TExpr | null): TStmt {
     case "break": case "continue": case "throw": return s;
     case "expr": return { ...s, expr: r(s.expr) };
     case "if": return { ...s, cond: r(s.cond), then: s.then.map(t => mapTStmt(t, f)), else: s.else.map(t => mapTStmt(t, f)) };
-    case "while": return { ...s, cond: r(s.cond), invariants: s.invariants.map(r), body: s.body.map(t => mapTStmt(t, f)) };
+    case "while": return { ...s, cond: r(s.cond), invariants: s.invariants.map(r),
+      decreases: s.decreases ? r(s.decreases) : null, doneWith: s.doneWith ? r(s.doneWith) : null,
+      body: s.body.map(t => mapTStmt(t, f)) };
     case "switch": return { ...s, expr: r(s.expr), cases: s.cases.map(c => ({ ...c, body: c.body.map(t => mapTStmt(t, f)) })), defaultBody: s.defaultBody.map(t => mapTStmt(t, f)) };
-    case "forof": return { ...s, iterable: r(s.iterable), invariants: s.invariants.map(r), body: s.body.map(t => mapTStmt(t, f)) };
+    case "forof": return { ...s, iterable: r(s.iterable), invariants: s.invariants.map(r),
+      doneWith: s.doneWith ? r(s.doneWith) : null, body: s.body.map(t => mapTStmt(t, f)) };
     case "ghostLet": return { ...s, init: r(s.init) };
     case "ghostAssign": return { ...s, value: r(s.value) };
-    case "assert": return { ...s, expr: r(s.expr) };
+    case "assert": return { ...s, expr: r(s.expr), ...(s.witness ? { witness: r(s.witness) } : {}) };
     case "someMatch": return { ...s, scrutinee: r(s.scrutinee), someBody: s.someBody.map(t => mapTStmt(t, f)), noneBody: s.noneBody.map(t => mapTStmt(t, f)) };
     case "tagMatch": return { ...s, scrutinee: r(s.scrutinee),
       cases: s.cases.map(c => ({ ...c, body: c.body.map(t => mapTStmt(t, f)) })),
@@ -174,18 +184,42 @@ function mapTStmt(s: TStmt, f: (e: TExpr) => TExpr | null): TStmt {
 
 // ── Backend configuration ───────────────────────────────────
 
+/**
+ * Supported Lean and Dafny backend identities.
+ *
+ * @since 0.1.0
+ * @category models
+ */
 export type Backend = "lean" | "dafny";
 
+/**
+ * Backend capabilities used during lowering.
+ *
+ * @since 0.1.0
+ * @category models
+ */
 export interface TransformOptions {
   backend: Backend;
   monadic: boolean;
 }
 
+/**
+ * Lowering options for the Lean backend.
+ *
+ * @since 0.1.0
+ * @category models
+ */
 export const LEAN_OPTIONS: TransformOptions = {
   backend: "lean",
   monadic: true,
 };
 
+/**
+ * Lowering options for the Dafny backend.
+ *
+ * @since 0.1.0
+ * @category models
+ */
 export const DAFNY_OPTIONS: TransformOptions = {
   backend: "dafny",
   monadic: false,
@@ -265,14 +299,18 @@ function isRecordType(ty: Ty): boolean {
  *  the always-truthy types so callers can unwrap directly instead of emitting
  *  a redundant guard. */
 function valueTruthyCond(value: Expr, ty: Ty): Expr | null {
-  if (!isFalsyCapableTy(ty)) return null;
+  if (!isFalsyCapableTy(ty, _typeDecls)) return null;
   switch (ty.kind) {
     case "int": case "nat":
       return { kind: "binop", op: "≠", left: value, right: { kind: "num", value: 0 } };
+    case "real":
+      return { kind: "binop", op: "≠", left: value, right: { kind: "toReal", expr: { kind: "num", value: 0 } } };
     case "string":
       return { kind: "binop", op: ">", left: { kind: "field", obj: value, field: "length" }, right: { kind: "num", value: 0 } };
     case "bool":
       return value;
+    case "user":
+      return { kind: "binop", op: "≠", left: value, right: { kind: "constructor", name: "", type: ty.name, args: [] } };
     default:
       return null;
   }
@@ -329,7 +367,8 @@ function flattenLambdaBody(stmts: Stmt[]): Expr | null {
   const first = stmts[0]!;
   const rest = stmts.slice(1);
   if (first.kind === "return") return first.value;
-  if (first.kind === "let" && !first.mutable) {
+  // A collection binding is marked mutable even if never changed. Actual assignments still fail below.
+  if (first.kind === "let") {
     const body = flattenLambdaBody(rest);
     return body === null ? null : { kind: "let", name: first.name, value: first.value, body };
   }
@@ -360,14 +399,60 @@ function flattenLambdaBody(stmts: Stmt[]): Expr | null {
   return null;
 }
 
+/** Finish an expression arm by assigning its result; early returns consume their continuation.
+ * Loops and escaping control flow remain unsupported instead of changing their meaning. */
+function assignExpressionResult(stmts: Stmt[], target: string): Stmt[] | null {
+  const first = stmts[0];
+  if (!first) return null;
+  const rest = stmts.slice(1);
+  if (first.kind === "return") return [{ kind: "assign", target, value: first.value }];
+  if (first.kind === "if") {
+    const thenBody = assignExpressionResult([...first.then, ...rest], target);
+    const elseBody = assignExpressionResult([...first.else, ...rest], target);
+    return thenBody && elseBody ? [{ ...first, then: thenBody, else: elseBody }] : null;
+  }
+  if (first.kind === "match") {
+    const arms: StmtMatchArm[] = [];
+    for (const arm of first.arms) {
+      const body = assignExpressionResult([...arm.body, ...rest], target);
+      if (!body) return null;
+      arms.push({ ...arm, body });
+    }
+    return [{ ...first, arms }];
+  }
+  if (!["let", "let-bind", "assign", "bind", "assert", "ghostLet", "ghostAssign"].includes(first.kind)) return null;
+  const tail = assignExpressionResult(rest, target);
+  return tail ? [first, ...tail] : null;
+}
+
+/** A branch-scoped value computed by statements. Every arm overwrites the initial arbitrary value. */
+function scopedConditionalResult(binds: Stmt[], type: Ty, cond: Expr, thenBody: Stmt[], thenExpr: Expr, elseBody: Stmt[], elseExpr: Expr): Expr {
+  const name = freshName("_conditional" + _liftCounter++);
+  binds.push(
+    { kind: "let", name, type, mutable: true, value: { kind: "havoc", type } },
+    { kind: "if", cond,
+      then: [...thenBody, { kind: "assign", target: name, value: thenExpr }],
+      else: [...elseBody, { kind: "assign", target: name, value: elseExpr }] },
+  );
+  return { kind: "var", name };
+}
+
+/** Lower an operand JavaScript evaluates only on one path. In a Dafny method its lifted calls stay in `body`,
+ *  for that path's block; elsewhere they join `binds`. */
+function lowerBranch(e: TExpr, binds: Stmt[] | null): { body: Stmt[]; expr: Expr } {
+  if (binds === null || _opts.backend !== "dafny") return { body: [], expr: lowerExpr(e, binds) };
+  const body: Stmt[] = [];
+  return { body, expr: lowerExpr(e, body) };
+}
+
 /**
  * Lower a typed expression to Backend IR.
  *
  * When `binds` is non-null, embedded method calls are extracted into
  * `let ← ` binds (monadic lifting / selective ANF).  Lifting propagates
  * through binop, unop, and call arguments — the expression kinds where
- * a method call can appear inline in TS.  It does NOT propagate into
- * field, index, record, forall, or exists sub-expressions.
+ * a method call can appear inline in TS, and through a field read's object.
+ * It does NOT propagate into index, record, forall, or exists sub-expressions.
  */
 
 /** JS truthiness coercion for `if`/`while`/`?:` conditions.
@@ -384,15 +469,19 @@ function flattenLambdaBody(stmts: Stmt[]): Expr | null {
  *  Optional conds never arrive here — narrow.ts rewrites them to someMatch. */
 function asCondition(e: TExpr): TExpr {
   const bool: Ty = { kind: "bool" };
-  if (e.ty.kind === "bool") return e;
+  // Logical operators first: `n && true` has the right operand's boolean type, but `n` still needs `n != 0`.
   if (e.kind === "binop" && (e.op === "&&" || e.op === "||"))
     return { ...e, left: asCondition(e.left), right: asCondition(e.right), ty: bool };
-  if (e.ty.kind === "int" || e.ty.kind === "nat")
-    return { kind: "binop", op: "!==", left: e, right: { kind: "num", value: 0, ty: e.ty }, ty: bool };
+  if (e.ty.kind === "bool") return e;
+  if (e.ty.kind === "int" || e.ty.kind === "nat" || e.ty.kind === "real")
+    return { kind: "binop", op: "!==", left: e, right: { kind: "num", value: 0, ty: e.ty.kind === "real" ? { kind: "int" } : e.ty }, ty: bool };
   if (e.ty.kind === "string")
     return { kind: "binop", op: ">",
       left: { kind: "field", obj: e, field: "length", ty: { kind: "nat" } },
       right: { kind: "num", value: 0, ty: { kind: "nat" } }, ty: bool };
+  // A string-literal union runs as a string: only its `""` member is falsy.
+  if (hasEmptyStringMember(_typeDecls, e.ty))
+    return { kind: "binop", op: "!==", left: e, right: { kind: "str", value: "", ty: e.ty }, ty: bool };
   // Arrays, objects, maps, sets, tuples are always truthy in JS (even `[]`/`{}`).
   if (["array", "user", "map", "set", "tuple"].includes(e.ty.kind))
     return { kind: "bool", value: true, ty: bool };
@@ -497,8 +586,13 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
         };
       }
       // Number truthiness: !n → n == 0
-      if (e.op === "!" && (e.expr.ty.kind === "int" || e.expr.ty.kind === "nat"))
-        return { kind: "binop", op: "=", left: lowerExpr(e.expr, binds), right: { kind: "num", value: 0 } };
+      if (e.op === "!" && (e.expr.ty.kind === "int" || e.expr.ty.kind === "nat" || e.expr.ty.kind === "real"))
+        return { kind: "binop", op: "=", left: lowerExpr(e.expr, binds), right: e.expr.ty.kind === "real"
+          ? { kind: "toReal", expr: { kind: "num", value: 0 } }
+          : { kind: "num", value: 0 } };
+      // String-union truthiness: !c → c == its `""` member.
+      if (e.op === "!" && e.expr.ty.kind === "user" && hasEmptyStringMember(_typeDecls, e.expr.ty))
+        return { kind: "binop", op: "=", left: lowerExpr(e.expr, binds), right: { kind: "constructor", name: "", type: e.expr.ty.name, args: [] } };
       // Object truthiness: arrays, objects, maps, and sets are always truthy in
       // JS, so `!x` is always false.
       if (e.op === "!" && ["array", "user", "map", "set", "tuple"].includes(e.expr.ty.kind)) {
@@ -508,6 +602,19 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       return { kind: "unop", op: e.op === "!" ? "¬" : e.op, expr: lowerExpr(e.expr, binds) };
 
     case "binop": {
+      // Keep RHS statements behind a boolean short-circuit guard.
+      if (binds && _opts.backend === "dafny" && (e.op === "&&" || e.op === "||") && e.left.ty.kind === "bool" && e.right.ty.kind === "bool") {
+        const left = lowerExpr(e.left, binds);
+        const rightBinds: Stmt[] = [];
+        const right = lowerExpr(e.right, rightBinds);
+        if (rightBinds.length > 0) {
+          const constant: Expr = { kind: "bool", value: e.op === "||" };
+          return e.op === "&&"
+            ? scopedConditionalResult(binds, e.ty, left, rightBinds, right, [], constant)
+            : scopedConditionalResult(binds, e.ty, left, [], constant, rightBinds, right);
+        }
+        return { kind: "binop", op: BOOL_OP_MAP[e.op] ?? e.op, left, right };
+      }
       // Implication: flatten (A && B) ==> C → implies [A, B] C
       // Spec-only — no lifting through premises/conclusion.
       if (e.op === "==>") {
@@ -564,10 +671,17 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
         const cmpOp = BOOL_OP_MAP[op] ?? op;
         const noneVal = e.op === "!==" ? true : false;
         const bound = matchBinder("value");
+        const realCtx = innerTy.kind === "real" || valSide.ty.kind === "real";
+        const boundExpr: Expr = realCtx && isIntegral(innerTy)
+          ? { kind: "toReal", expr: { kind: "var", name: bound } }
+          : { kind: "var", name: bound };
+        const rightExpr: Expr = realCtx && isIntegral(valSide.ty)
+          ? { kind: "toReal", expr: valExpr }
+          : valExpr;
         return {
           kind: "match", scrutinee: optExpr,
           arms: [
-            { pattern: pCtor("some", bound), body: { kind: "binop", op: cmpOp, left: { kind: "var", name: bound }, right: valExpr } },
+            { pattern: pCtor("some", bound), body: { kind: "binop", op: cmpOp, left: boundExpr, right: rightExpr } },
             { pattern: pCtor("none"), body: { kind: "bool", value: noneVal } },
           ],
         };
@@ -599,9 +713,29 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       // unwrap directly. Same gate as condition-facts' `canBeFalsy`.
       if (e.op === "||" && e.left.ty.kind === "optional") {
         const optExpr = lowerExpr(e.left, binds);
-        const defaultExpr = lowerExpr(e.right, binds);
+        const fallback = lowerBranch(e.right, binds);
         const bound = matchBinder("value");
         const truthy = valueTruthyCond({ kind: "var", name: bound }, e.left.ty.inner);
+        if (binds && fallback.body.length > 0) {
+          // The default's calls run only in the arms that select it; each arm lowers its own copy.
+          const name = freshName("_optional" + _liftCounter++);
+          const assign = (value: Expr): Stmt => ({ kind: "assign", target: name, value });
+          const someValue = assign({ kind: "var", name: bound });
+          let someArm: Stmt[] = [someValue];
+          if (truthy) {
+            const again = lowerBranch(e.right, binds);
+            someArm = [{ kind: "if", cond: truthy, then: [someValue], else: [...again.body, assign(again.expr)] }];
+          }
+          binds.push(
+            { kind: "let", name, type: e.ty, mutable: true, value: { kind: "havoc", type: e.ty } },
+            { kind: "match", scrutinee: optExpr, arms: [
+              { pattern: pCtor("some", bound), body: someArm },
+              { pattern: pCtor("none"), body: [...fallback.body, assign(fallback.expr)] },
+            ] },
+          );
+          return { kind: "var", name };
+        }
+        const defaultExpr = fallback.expr;
         const someBody: Expr = truthy
           ? { kind: "if", cond: truthy, then: { kind: "var", name: bound }, else: defaultExpr }
           : { kind: "var", name: bound };
@@ -620,14 +754,19 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       if (e.op === "||" && e.left.kind === "index" && e.left.obj.ty.kind === "map") {
         const map = lowerExpr(e.left.obj, binds);
         const key = lowerExpr(e.left.idx, binds);
-        const right = lowerExpr(e.right, binds);
+        const right = lowerBranch(e.right, binds);
         const got: Expr = { kind: "index", arr: map, idx: key };
         const truthy = valueTruthyCond(got, e.left.obj.ty.value);
+        const present: Expr = { kind: "binop", op: "in", left: key, right: map };
+        if (binds && right.body.length > 0) {
+          const useStored: Expr = truthy ? { kind: "binop", op: BOOL_OP_MAP["&&"] ?? "&&", left: present, right: truthy } : present;
+          return scopedConditionalResult(binds, e.ty, useStored, [], got, right.body, right.expr);
+        }
         return {
           kind: "if",
-          cond: { kind: "binop", op: "in", left: key, right: map },
-          then: truthy ? { kind: "if", cond: truthy, then: got, else: right } : got,
-          else: right,
+          cond: present,
+          then: truthy ? { kind: "if", cond: truthy, then: got, else: right.expr } : got,
+          else: right.expr,
         };
       }
       // || on non-optional array → `xs` itself: every array (even `[]`) is truthy
@@ -638,21 +777,29 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       if (e.op === "||" && e.left.ty.kind === "array") {
         return lowerExpr(e.left, binds);
       }
+      // || on a string union → `c` unless it is the `""` member; a union without one is always truthy.
+      if (e.op === "||" && e.left.ty.kind === "user" && declOfTy(_typeDecls, e.left.ty)?.kind === "string-union" &&
+          tyEqual(e.left.ty, e.right.ty)) {
+        const left = lowerExpr(e.left, binds);
+        const truthy = valueTruthyCond(left, e.left.ty);
+        if (!truthy) return left;
+        const right = lowerBranch(e.right, binds);
+        if (binds && right.body.length > 0) return scopedConditionalResult(binds, e.ty, truthy, [], left, right.body, right.expr);
+        return { kind: "if", cond: truthy, then: left, else: right.expr };
+      }
       // || on non-optional string/user → if non-empty then x else default
       if (e.op === "||" && (e.left.ty.kind === "string" ||
           (e.left.ty.kind === "user" && e.right.ty.kind === "string"))) {
         const left = lowerExpr(e.left, binds);
-        const right = lowerExpr(e.right, binds);
+        const right = lowerBranch(e.right, binds);
         // `s || undefined` produces `Option<string>` — wrap the truthy branch in Some.
         const rightIsUndef = e.right.kind === "var" && e.right.name === "undefined";
-        return {
-          kind: "if",
-          // strings carry the `length` marker — it renders to `|x|` in Dafny and
-          // `.length` in Lean (whose String has no `.size` field).
-          cond: { kind: "binop", op: ">", left: { kind: "field", obj: left, field: e.left.ty.kind === "string" ? "length" : "size" }, right: { kind: "num", value: 0 } },
-          then: rightIsUndef ? { kind: "app", fn: "Some", args: [left] } : left,
-          else: right,
-        };
+        // strings carry the `length` marker — it renders to `|x|` in Dafny and
+        // `.length` in Lean (whose String has no `.size` field).
+        const cond: Expr = { kind: "binop", op: ">", left: { kind: "field", obj: left, field: e.left.ty.kind === "string" ? "length" : "size" }, right: { kind: "num", value: 0 } };
+        const then: Expr = rightIsUndef ? { kind: "app", fn: "Some", args: [left] } : left;
+        if (binds && right.body.length > 0) return scopedConditionalResult(binds, e.ty, cond, [], then, right.body, right.expr);
+        return { kind: "if", cond, then, else: right.expr };
       }
       // `bool || undefined` → `if bool then Some(bool) else None`. Used in
       // optional-field initialization where the source assigns a truthy/false
@@ -671,9 +818,10 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       // || on a number → `if x != 0 then x else default` (0 the only falsy int).
       if (e.op === "||" && (e.left.ty.kind === "int" || e.left.ty.kind === "nat")) {
         const left = lowerExpr(e.left, binds);
-        const right = lowerExpr(e.right, binds);
+        const right = lowerBranch(e.right, binds);
         const truthy = valueTruthyCond(left, e.left.ty)!;
-        return { kind: "if", cond: truthy, then: left, else: right };
+        if (binds && right.body.length > 0) return scopedConditionalResult(binds, e.ty, truthy, [], left, right.body, right.expr);
+        return { kind: "if", cond: truthy, then: left, else: right.expr };
       }
       // String concatenation: `+` with a string operand. Stringify int/nat
       // operands (Dafny NatToString, Lean toString) and join with arrayConcat
@@ -732,12 +880,14 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
     }
 
     case "field":
+      // The object is evaluated before the read, unconditionally, so a method call in it lifts to a bind in order
+      // (`f(x).items`); short-circuit operands are scoped by the binop case.
       if (e.field === "length" && isArray(e.obj.ty))
-        return { kind: "field", obj: transformExpr(e.obj), field: "size" };
+        return { kind: "field", obj: lowerExpr(e.obj, binds), field: "size" };
       if (e.field === "length" && e.obj.ty.kind === "string")
-        return { kind: "field", obj: transformExpr(e.obj), field: "length" };
+        return { kind: "field", obj: lowerExpr(e.obj, binds), field: "length" };
       if (e.field === "size" && (e.obj.ty.kind === "map" || e.obj.ty.kind === "set"))
-        return { kind: "field", obj: transformExpr(e.obj), field: "collectionSize" };
+        return { kind: "field", obj: lowerExpr(e.obj, binds), field: "collectionSize" };
       // Boolean discriminant bare access: `result.ok` where Result has variants
       // {ok: true, ...} | {ok: false, ...}. String discriminants are always used via
       // comparison (x.kind === 'Foo' → x.Foo?), but boolean discriminants are used
@@ -746,7 +896,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       if (e.isDiscriminant && e.obj.ty.kind === "user") {
         const decl = unionDeclOfTy(_typeDecls, e.obj.ty);
         if (decl?.variants?.some(v => v.name === "true")) {
-          return { kind: "field", obj: transformExpr(e.obj), field: "true_?" };
+          return { kind: "field", obj: lowerExpr(e.obj, binds), field: "true_?" };
         }
         // Surviving string-discriminant read (`x.kind` used as a value —
         // compared against another union's tag, passed as an argument, …):
@@ -778,10 +928,10 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
           });
           const matching = differ ? owners.filter(v => { const t = ownerTy(v); return t && tyEqual(t, e.ty); }) : [];
           const ctor = e.ofVariant ?? (matching.length === 1 ? matching[0].name : undefined);
-          return { kind: "field", obj: transformExpr(e.obj), field: e.field, fromUnion: baseName, ctor, datatypeField: true };
+          return { kind: "field", obj: lowerExpr(e.obj, binds), field: e.field, fromUnion: baseName, ctor, datatypeField: true };
         }
       }
-      return { kind: "field", obj: transformExpr(e.obj), field: e.field, datatypeField: isRecordType(e.obj.ty) };
+      return { kind: "field", obj: lowerExpr(e.obj, binds), field: e.field, datatypeField: isRecordType(e.obj.ty) };
 
     case "index": {
       const idx = transformExpr(e.idx);
@@ -829,10 +979,15 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       if (e.fn.kind === "field" && e.fn.obj.kind === "var" && e.fn.obj.name === "Math") {
         if (e.fn.field === "abs" && e.args.length === 1)
           return { kind: "app", fn: "MathAbs", args: [lowerExpr(e.args[0], binds)] };
-        if (e.fn.field === "min" && e.args.length === 2)
-          return { kind: "app", fn: "MathMin", args: e.args.map(a => lowerExpr(a, binds)) };
-        if (e.fn.field === "max" && e.args.length === 2)
-          return { kind: "app", fn: "MathMax", args: e.args.map(a => lowerExpr(a, binds)) };
+        if ((e.fn.field === "min" || e.fn.field === "max") && e.args.length === 2) {
+          const name = e.fn.field === "min" ? "MathMin" : "MathMax";
+          // A real operand makes the comparison real: lift integral operands and use the real helper.
+          if (_opts.backend === "dafny" && e.args.some(a => a.ty.kind === "real")) {
+            const lift = (a: TExpr): Expr => isIntegral(a.ty) ? { kind: "toReal", expr: lowerExpr(a, binds) } : lowerExpr(a, binds);
+            return { kind: "app", fn: `${name}Real`, args: e.args.map(lift) };
+          }
+          return { kind: "app", fn: name, args: e.args.map(a => lowerExpr(a, binds)) };
+        }
       }
       // Math.ceil(x): CeilReal on real args, identity on int
       if (e.fn.kind === "field" && e.fn.field === "ceil" && e.fn.obj.kind === "var" && e.fn.obj.name === "Math" && e.args.length === 1) {
@@ -914,6 +1069,47 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
           return { kind: "var", name };
         }
         return result;
+      }
+      // An immediately invoked arrow is its body with each argument evaluated once, before parameter bindings.
+      // Fresh argument temporaries preserve outer references in later arguments (`((x,y)=>x-y)(y,x)`).
+      if (e.fn.kind === "lambda" && e.fn.params.length === e.args.length) {
+        const args = e.args.map(a => ({ name: freshName(`_argument${_liftCounter++}`), value: lowerExpr(a, binds) }));
+        const stmts = transformStmts(e.fn.body, _typeDecls);
+        let flat = flattenLambdaBody(stmts);
+        if (flat === null && e.fn.matchExpression && binds && _opts.backend === "dafny") {
+          const name = freshName("_matchResult" + _liftCounter++);
+          const body = assignExpressionResult(stmts, name);
+          if (body) {
+            for (let i = 0; i < args.length; i++) {
+              binds.push({ kind: "let", name: args[i]!.name, type: e.fn.params[i]!.ty, mutable: false, value: args[i]!.value });
+            }
+            for (let i = 0; i < e.fn.params.length; i++) {
+              binds.push({ kind: "let", name: e.fn.params[i]!.name, type: e.fn.params[i]!.ty, mutable: false, value: { kind: "var", name: args[i]!.name } });
+            }
+            binds.push({ kind: "let", name, type: e.ty, mutable: true, value: { kind: "havoc", type: e.ty } }, ...body);
+            return { kind: "var", name };
+          }
+        }
+        if (flat === null) {
+          const failure = (ss: Stmt[]): string => {
+            const first = ss[0];
+            if (!first) return "empty body";
+            if (first.kind === "let" && !first.mutable) return `let ${first.name}: ${failure(ss.slice(1))}`;
+            if (first.kind === "match") {
+              const arm = first.arms.find(a => flattenLambdaBody([...a.body, ...ss.slice(1)]) === null);
+              if (arm) return `match ${JSON.stringify(arm.pattern)}: ${failure([...arm.body, ...ss.slice(1)])}`;
+            }
+            return first.kind === "let" ? `mutable let ${first.name}` : first.kind;
+          };
+          throw new Error(`an immediately invoked arrow must be lets and one return: ${failure(stmts)}`);
+        }
+        for (let i = e.fn.params.length - 1; i >= 0; i--) {
+          flat = { kind: "let", name: e.fn.params[i]!.name, value: { kind: "var", name: args[i]!.name }, body: flat };
+        }
+        for (let i = args.length - 1; i >= 0; i--) {
+          flat = { kind: "let", name: args[i]!.name, value: args[i]!.value, body: flat };
+        }
+        return flat;
       }
       if (e.fn.kind !== "var")
         throw new Error(`Unsupported call expression: ${e.fn.kind}`);
@@ -1053,11 +1249,20 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       // negation forms (`!s` → `s == ""`).  Optional conds are already
       // rewritten to someMatch by narrow.ts.
       const cond = lowerExpr(asCondition(e.cond), binds);
-      let thenExpr = lowerExpr(e.then, binds);
-      let elseExpr = lowerExpr(e.else, binds);
+      const scoped = binds !== null && _opts.backend === "dafny";
+      const thenBinds: Stmt[] = [], elseBinds: Stmt[] = [];
+      let thenExpr = lowerExpr(e.then, scoped ? thenBinds : binds);
+      let elseExpr = lowerExpr(e.else, scoped ? elseBinds : binds);
       if (e.ty.kind === "optional") {
         thenExpr = wrapOptionalBranch(thenExpr, e.then);
         elseExpr = wrapOptionalBranch(elseExpr, e.else);
+      }
+      if (e.ty.kind === "real") {
+        if (isIntegral(e.then.ty)) thenExpr = { kind: "toReal", expr: thenExpr };
+        if (isIntegral(e.else.ty)) elseExpr = { kind: "toReal", expr: elseExpr };
+      }
+      if (binds && scoped && (thenBinds.length > 0 || elseBinds.length > 0)) {
+        return scopedConditionalResult(binds, e.ty, cond, thenBinds, thenExpr, elseBinds, elseExpr);
       }
       return { kind: "if", cond, then: thenExpr, else: elseExpr };
     }
@@ -1080,29 +1285,32 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       return { kind: "havoc", type: e.ty };
 
     case "someMatch": {
-      let someBody: Expr;
-      let scrutinee: Expr | string;
       const path = asTAccessPath(e.scrutinee);
-      if (path) {
-        // Pure access path (var or any depth of obj.f.g.h) — substitute the
-        // path with the binder pre-lowering.
-        const replaced = replacePathInTExpr(e.someBody, path, e.binder, e.binderTy);
-        someBody = lowerExpr(replaced, binds);
-        // Bare-var shortcut, but route \result through lowerExpr so the
-        // lemma-side replaceVar pass can substitute it with the function call.
-        scrutinee = path.fields.length === 0 && path.rootVar !== "\\result"
-          ? varE(path.rootVar)
-          : lowerExpr(e.scrutinee, binds);
-      } else {
-        // Complex scrutinee — narrow pre-bound the someBody to use the binder directly,
-        // so no substitution needed. Used by optChain rewrites.
-        someBody = lowerExpr(e.someBody, binds);
-        scrutinee = lowerExpr(e.scrutinee, binds);
-      }
-      let noneBody = lowerExpr(e.noneBody, binds);
+      const someValue = path ? replacePathInTExpr(e.someBody, path, e.binder, e.binderTy) : e.someBody;
+      // A substituted path projection is the unwrapped payload: wrap by that source, not the old Option slot.
+      const someSource = someValue;
+      // Evaluate the scrutinee first, and keep branch calls inside their binder scope.
+      const scrutinee = lowerExpr(e.scrutinee, binds);
+      const scoped = binds !== null && _opts.backend === "dafny";
+      const someBinds: Stmt[] = [], noneBinds: Stmt[] = [];
+      let someBody = lowerExpr(someValue, scoped ? someBinds : binds);
+      let noneBody = lowerExpr(e.noneBody, scoped ? noneBinds : binds);
       if (e.ty.kind === "optional") {
-        someBody = wrapOptionalBranch(someBody, e.someBody);
+        // A path projection substituted above is now the unwrapped payload.
+        // Wrap according to that refined source type, not the old Option slot.
+        someBody = wrapOptionalBranch(someBody, someSource);
         noneBody = wrapOptionalBranch(noneBody, e.noneBody);
+      }
+      if (binds && scoped && (someBinds.length > 0 || noneBinds.length > 0)) {
+        const name = freshName("_optional" + _liftCounter++);
+        binds.push(
+          { kind: "let", name, type: e.ty, mutable: true, value: { kind: "havoc", type: e.ty } },
+          { kind: "match", scrutinee, arms: [
+            { pattern: pCtor("some", e.binder), body: [...someBinds, { kind: "assign", target: name, value: someBody }] },
+            { pattern: pCtor("none"), body: [...noneBinds, { kind: "assign", target: name, value: noneBody }] },
+          ] },
+        );
+        return { kind: "var", name };
       }
       return {
         kind: "match", scrutinee,
@@ -1111,6 +1319,14 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
           { pattern: pCtor("none"), body: noneBody },
         ],
       };
+    }
+
+    case "let": {
+      // Statement context binds the value as a statement, so a method call in it stays a statement-level bind.
+      const value = lowerExpr(e.value, binds);
+      if (!binds) return { kind: "let", name: e.name, value, body: lowerExpr(e.body, null) };
+      binds.push({ kind: "let", name: e.name, type: e.value.ty, mutable: false, value });
+      return lowerExpr(e.body, binds);
     }
 
     case "tagMatch": {
@@ -1127,30 +1343,43 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       const varName = e.scrutinee.kind === "var" ? e.scrutinee.name : undefined;
       const pathHint = varName ?? scrutineeHint(e.scrutinee);
       const wrapOpt = e.ty.kind === "optional";
-      const arms: MatchArm[] = e.cases.map(c => {
+      // Each arm keeps its lifted calls; the binder substitution reaches them too.
+      const arms: { pattern: MatchPattern; body: Stmt[]; expr: Expr }[] = e.cases.map(c => {
         const variant = decl?.variants?.find(v => v.name === c.variant);
         const fields = variant?.fields ?? [];
-        let body = lowerExpr(c.body, binds);
+        let sub = (x: Expr): Expr => x;
         if (varName && fields.length > 0) {
-          body = replaceFieldAccess(body, varName, fields, c.variant, tyBaseName(e.typeName));
-          if (isSynthArrayUnion && fields.length === 1) {
-            body = replaceVarInExpr(body, varName, matchBinder(fields[0].name, varName));
-          }
+          const binder = isSynthArrayUnion && fields.length === 1 ? matchBinder(fields[0].name, varName) : undefined;
+          sub = x => {
+            const replaced = replaceFieldAccess(x, varName, fields, c.variant, tyBaseName(e.typeName));
+            return binder ? replaceVarInExpr(replaced, varName, binder) : replaced;
+          };
         } else if (!varName && isSynthArrayUnion && fields.length === 1) {
           // Path scrutinee (e.g. `m.content`): replace structural occurrences
           // with the binder var ref.
           const binderName = matchBinder(fields[0].name, pathHint);
-          body = replaceExprInExpr(body, scrutinee, { kind: "var", name: binderName });
+          sub = x => replaceExprInExpr(x, scrutinee, { kind: "var", name: binderName });
         }
-        if (wrapOpt) body = wrapOptionalBranch(body, c.body);
-        return { pattern: buildMatchPattern(c.variant, fields, pathHint), body };
+        const lowered = lowerBranch(c.body, binds);
+        let expr = sub(lowered.expr);
+        if (wrapOpt) expr = wrapOptionalBranch(expr, c.body);
+        return { pattern: buildMatchPattern(c.variant, fields, pathHint), body: lowered.body.map(st => mapStmt(st, sub)), expr };
       });
       if (e.fallthrough) {
-        let body = lowerExpr(e.fallthrough, binds);
-        if (wrapOpt) body = wrapOptionalBranch(body, e.fallthrough);
-        arms.push({ pattern: pWild(), body });
+        const lowered = lowerBranch(e.fallthrough, binds);
+        const expr = wrapOpt ? wrapOptionalBranch(lowered.expr, e.fallthrough) : lowered.expr;
+        arms.push({ pattern: pWild(), body: lowered.body, expr });
       }
-      return { kind: "match", scrutinee: varName !== undefined ? varE(varName) : scrutinee, arms };
+      const matched = varName !== undefined ? varE(varName) : scrutinee;
+      if (binds && arms.some(a => a.body.length > 0)) {
+        const name = freshName("_matchResult" + _liftCounter++);
+        binds.push(
+          { kind: "let", name, type: e.ty, mutable: true, value: { kind: "havoc", type: e.ty } },
+          { kind: "match", scrutinee: matched, arms: arms.map(a => ({ pattern: a.pattern, body: [...a.body, { kind: "assign", target: name, value: a.expr }] })) },
+        );
+        return { kind: "var", name };
+      }
+      return { kind: "match", scrutinee: matched, arms: arms.map(a => ({ pattern: a.pattern, body: a.expr })) };
     }
   }
 }
@@ -1288,12 +1517,13 @@ function buildPopLowering(arrName: string, arrTy: Ty): { optValue: Expr; guarded
   return { optValue, guardedTrunc };
 }
 /**
- * Velvet (Lean backend) rejects `return` inside a loop. For a function shaped as
- * `…; while (…) { … early returns … }; return fallthrough`, hoist a mutable
- * result variable: each in-loop `return e` becomes `_loopRet := e; break`, then
- * `return _loopRet` after the loop. The trailing fallthrough return seeds
- * `_loopRet`, so a normal loop exit returns it unchanged. Dafny is untouched —
- * it keeps the native early returns.
+ * Velvet (Lean backend) rejects `return` inside a loop. For a loop with early
+ * returns, hoist a mutable result variable and a returned flag: each in-loop
+ * `return e` becomes `_loopRet := e; _loopDone := true; break`, and the loop is
+ * followed by `if _loopDone then return _loopRet` and the original continuation,
+ * which a normal loop exit runs against the final loop state. A loop that ends
+ * the method has no continuation, so `return _loopRet` alone follows it.
+ * Dafny is untouched — it keeps the native early returns.
  */
 function stmtsContainReturn(stmts: Stmt[]): boolean {
   for (const s of stmts) {
@@ -1305,17 +1535,20 @@ function stmtsContainReturn(stmts: Stmt[]): boolean {
   return false;
 }
 
-function replaceReturnsWithBreak(stmts: Stmt[], retVar: string): Stmt[] {
+function replaceReturnsWithBreak(stmts: Stmt[], retVar: string, doneVar?: string): Stmt[] {
   return stmts.flatMap((s): Stmt[] => {
-    if (s.kind === "return") return [{ kind: "assign", target: retVar, value: s.value }, { kind: "break" }];
-    if (s.kind === "if") return [{ ...s, then: replaceReturnsWithBreak(s.then, retVar), else: replaceReturnsWithBreak(s.else, retVar) }];
-    if (s.kind === "match") return [{ ...s, arms: s.arms.map(a => ({ ...a, body: replaceReturnsWithBreak(a.body, retVar) })) }];
+    if (s.kind === "return") return [
+      { kind: "assign", target: retVar, value: s.value },
+      ...(doneVar ? [{ kind: "assign" as const, target: doneVar, value: { kind: "bool" as const, value: true } }] : []),
+      { kind: "break" }];
+    if (s.kind === "if") return [{ ...s, then: replaceReturnsWithBreak(s.then, retVar, doneVar), else: replaceReturnsWithBreak(s.else, retVar, doneVar) }];
+    if (s.kind === "match") return [{ ...s, arms: s.arms.map(a => ({ ...a, body: replaceReturnsWithBreak(a.body, retVar, doneVar) })) }];
     return [s];
   });
 }
 
-// Seed value for `_loopRet` when a return-in-loop function has no trailing
-// fallthrough return. Readable literals for the primitives; everything else
+// Seed value for `_loopRet`, which only an in-loop return's assignment makes
+// observable. Readable literals for the primitives; everything else
 // (user types, arrays, maps, optionals) gets a typed `default : T` rather than a
 // type-incorrect `0` — these types derive `Inhabited`, so the default exists.
 function defaultExprForTy(ty: Ty): Expr {
@@ -1327,24 +1560,36 @@ function defaultExprForTy(ty: Ty): Expr {
   }
 }
 
-function eliminateReturnInLoops(stmts: Stmt[], retTy: Ty, resultInvariants: Expr[]): Stmt[] {
+function eliminateReturnInLoops(stmts: Stmt[], retTy: Ty, resultInvariants: (retVar: string) => Expr[]): Stmt[] {
   const out: Stmt[] = [];
+  let loops = 0;
   for (let i = 0; i < stmts.length; i++) {
     const s = stmts[i];
     if (s.kind === "while" && stmtsContainReturn(s.body)) {
-      const retVar = "_loopRet";
-      const next = stmts[i + 1];
-      const init: Expr = next && next.kind === "return" ? next.value : defaultExprForTy(retTy);
-      out.push({ kind: "let", name: retVar, type: retTy, mutable: true, value: init });
+      const suffix = loops === 0 ? "" : String(loops);
+      loops++;
+      const retVar = freshName(`_loopRet${suffix}`);
+      const ret: Expr = { kind: "var", name: retVar };
+      out.push({ kind: "let", name: retVar, type: retTy, mutable: true, value: defaultExprForTy(retTy) });
       // The result variable carries the postcondition (the function's `ensures`
-      // with `\result` → `_loopRet`) as a loop invariant: it holds initially (the
-      // fallthrough seed) and after each `_loopRet := e; break`, so the
-      // postcondition is re-established from the invariant when the loop exits.
-      // Where Dafny discharged the postcondition at each `return` site, the
-      // break-rewrite discharges it once, after the loop.
-      out.push({ ...s, invariants: [...s.invariants, ...resultInvariants], body: replaceReturnsWithBreak(s.body, retVar) });
-      out.push({ kind: "return", value: { kind: "var", name: retVar } });
-      if (next && next.kind === "return") i++; // consume the seeded fallthrough return
+      // with `\result` → the result variable) as a loop invariant, so the
+      // postcondition is re-established once, after the loop, where Dafny
+      // discharged it at each `return` site.
+      if (i + 1 === stmts.length) {
+        // No continuation: every exit returns the result variable.
+        out.push({ ...s, invariants: [...s.invariants, ...resultInvariants(retVar)], body: replaceReturnsWithBreak(s.body, retVar) });
+        out.push({ kind: "return", value: ret });
+        continue;
+      }
+      // A normal exit runs the continuation, so the postcondition invariant
+      // holds only once an in-loop return has set the flag.
+      const doneVar = freshName(`_loopDone${suffix}`);
+      const done: Expr = { kind: "var", name: doneVar };
+      out.push({ kind: "let", name: doneVar, type: { kind: "bool" }, mutable: true, value: { kind: "bool", value: false } });
+      out.push({ ...s,
+        invariants: [...s.invariants, ...resultInvariants(retVar).map((e): Expr => ({ kind: "implies", premises: [done], conclusion: e }))],
+        body: replaceReturnsWithBreak(s.body, retVar, doneVar) });
+      out.push({ kind: "if", cond: done, then: [{ kind: "return", value: ret }], else: [] });
     } else {
       out.push(s);
     }
@@ -1805,7 +2050,7 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
       return [{ kind: "ghostAssign", target: s.target, value: transformExpr(s.value) }];
 
     case "assert":
-      return [{ kind: "assert", expr: transformExpr(s.expr), assumed: s.assumed }];
+      return [{ kind: "assert", expr: transformExpr(s.expr), assumed: s.assumed, ...(s.witness ? { witness: transformExpr(s.witness) } : {}) }];
 
     case "someMatch": {
       const path = asTAccessPath(s.scrutinee);
@@ -1853,7 +2098,7 @@ function buildMatchArms<T>(
   varName: string | undefined, typeName: string, typeDecls: TypeDeclInfo[],
   transformBody: (body: TStmt[], varName: string | undefined, fields: { name: string; tsType: string }[], ctorName?: string) => T | null
 ): { pattern: MatchPattern; body: T }[] | null {
-  const decl = declOf(typeDecls, typeName);
+  const decl = declOf(typeDecls, tyBaseName(typeName));
   if (!decl || (decl.kind !== "string-union" && decl.kind !== "discriminated-union")) {
     throw new Error(`match type ${typeName} is not a declared union`);
   }
@@ -1896,7 +2141,7 @@ function emitMatchStmt(
   fallthrough: TStmt[],
   typeDecls: TypeDeclInfo[],
 ): Stmt {
-  const decl = declOf(typeDecls, typeName);
+  const decl = declOf(typeDecls, tyBaseName(typeName));
   // Synth array-unions (discriminant "__isArray__") have single-field variants
   // ArrayBranch(arr) / NonArrayBranch(val). The matched arm refers to the
   // scrutinee by its bare name/path (`content`, `m.content`), not `.arr`, so
@@ -1966,7 +2211,7 @@ function replaceVarInTStmts(stmts: TStmt[], oldName: string, newName: string, ne
 
 /** If the chain has matched all variants but one, return that remaining variant. */
 function remainingVariant(typeName: string, cases: { variant: string }[], typeDecls: TypeDeclInfo[]): { name: string; fields: { name: string; tsType: string; type?: Ty }[] } | null {
-  const decl = declOf(typeDecls, typeName);
+  const decl = declOf(typeDecls, tyBaseName(typeName));
   if (!decl?.variants) return null;
   const matched = new Set(cases.map(c => c.variant));
   const remaining = decl.variants.filter(v => !matched.has(v.name));
@@ -2170,18 +2415,27 @@ function matchesAccessPath(e: TExpr, path: AccessPath): boolean {
 }
 
 /** Replace every TExpr matching `path` with `var(binder, binderTy)`. */
+/** Inside the arm that bound `path` to `binder` the value is present: a presence check on the path itself
+ *  (`path !== undefined`, `path === undefined`) is a constant, and every other read of it is the binder. Replacing the
+ *  path inside the check would compare the inner value with None, which Dafny refuses. */
+function presentPath(path: AccessPath, binder: string, binderTy: Ty): (e: TExpr) => TExpr | null {
+  return e => {
+    if (e.kind === "binop" && (e.op === "===" || e.op === "!==" || e.op === "==" || e.op === "!=")) {
+      const other = e.right.kind === "var" && e.right.name === "undefined" ? e.left
+        : e.left.kind === "var" && e.left.name === "undefined" ? e.right : null;
+      if (other && matchesAccessPath(other, path)) return { kind: "bool", value: e.op === "!==" || e.op === "!=", ty: { kind: "bool" } } as TExpr;
+    }
+    return matchesAccessPath(e, path) ? { kind: "var", name: binder, ty: binderTy } as TExpr : null;
+  };
+}
+
 function replacePathInTExpr(expr: TExpr, path: AccessPath, binder: string, binderTy: Ty): TExpr {
-  return mapTExpr(expr, e =>
-    matchesAccessPath(e, path)
-      ? { kind: "var", name: binder, ty: binderTy } as TExpr : null
-  );
+  return mapTExpr(expr, presentPath(path, binder, binderTy));
 }
 
 function replacePathInTStmts(stmts: TStmt[], path: AccessPath, binder: string, binderTy: Ty): TStmt[] {
-  return stmts.map(s => mapTStmt(s, e =>
-    matchesAccessPath(e, path)
-      ? { kind: "var", name: binder, ty: binderTy } as TExpr : null
-  ));
+  const replace = presentPath(path, binder, binderTy);
+  return stmts.map(s => mapTStmt(s, replace));
 }
 
 /** Unwrap optional type on match-bound variables in TExpr.
@@ -2295,7 +2549,7 @@ function transformPureSwitch(s: TStmt & { kind: "switch" }, typeDecls: TypeDeclI
 
 function transformPureMatch(chain: Chain, typeDecls: TypeDeclInfo[]): Expr | null {
   const cases = chain.cases.map(c => ({ name: c.variant, body: c.body }));
-  const decl = declOf(typeDecls, chain.typeName);
+  const decl = declOf(typeDecls, tyBaseName(chain.typeName));
   // Synth array-unions have single-field variants and user code refers to the
   // scrutinee by its bare name, not field-accessed. See emitMatchStmt for
   // the statement-level counterpart of this substitution.
@@ -2340,6 +2594,9 @@ function transformPureMatch(chain: Chain, typeDecls: TypeDeclInfo[]): Expr | nul
 // ── Generate type declarations ───────────────────────────────
 
 function transformTypeDecl(d: TypeDeclInfo): Decl {
+  if (d.kind === "string-union" && d.sameAs !== undefined) {
+    return { kind: "type-alias", name: d.name, target: { kind: "user", name: d.sameAs } };
+  }
   if (d.kind === "string-union") {
     return {
       kind: "inductive", name: d.name,
@@ -2405,8 +2662,11 @@ function findReassignedNames(stmts: TStmt[], names: Set<string>): Set<string> {
  * (e.g., replacing `x: Option<T>` with `x_val: T`). In that case, when the
  * variable appears directly as a record spread field value, it's wrapped in
  * Some() to preserve the field's Optional type.
+ *
+ * @since 0.1.0
+ * @category utilities
  */
-function replaceVar(e: Expr, name: string, replacement: Expr, narrowing?: boolean): Expr {
+export function replaceVar(e: Expr, name: string, replacement: Expr, narrowing?: boolean): Expr {
   const rec = (expr: Expr) => replaceVar(expr, name, replacement, narrowing);
   return mapExpr(e, x => {
     if (x.kind === "var" && x.name === name) return replacement;
@@ -2433,7 +2693,11 @@ function replaceVar(e: Expr, name: string, replacement: Expr, narrowing?: boolea
 
 // ── Top-level transform ──────────────────────────────────────
 
-/** Transform for Lean backend — same logic, Lean options. */
+/** Transform for Lean backend — same logic, Lean options.
+ *
+ * @since 0.1.0
+ * @category utilities
+ */
 export function transformModuleLean(mod: TModule, specImport?: string, moduleBase?: string): { typesFile: Module | null; defFile: Module } {
   const prev = _opts;
   _opts = LEAN_OPTIONS;
@@ -2444,7 +2708,11 @@ export function transformModuleLean(mod: TModule, specImport?: string, moduleBas
   }
 }
 
-/** Transform for Dafny backend — same logic, Dafny options. */
+/** Transform for Dafny backend — same logic, Dafny options.
+ *
+ * @since 0.1.0
+ * @category utilities
+ */
 export function transformModuleDafny(mod: TModule): { typesFile: Module | null; defFile: Module } {
   const prev = _opts;
   _opts = DAFNY_OPTIONS;
@@ -2455,6 +2723,12 @@ export function transformModuleDafny(mod: TModule): { typesFile: Module | null; 
   }
 }
 
+/**
+ * Lower a typed module into backend type and definition modules.
+ *
+ * @since 0.1.0
+ * @category utilities
+ */
 export function transformModule(mod: TModule, specImport?: string, moduleBaseOverride?: string): { typesFile: Module | null; defFile: Module } {
   _forofCounters.clear();
   _liftCounter = 0;
@@ -2468,7 +2742,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
     kind: "const" as const,
     name: c.name,
     type: c.ty,
-    value: transformExpr(c.value),
+    value: c.value === null ? null : transformExpr(c.value),
   }));
 
   // Pure function mirrors
@@ -2491,6 +2765,8 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
         ensures,
         decreases: fn.decreases ? transformExpr(fn.decreases) : null,
         body,
+        opaque: fn.opaque,
+        reveals: fn.reveals,
       });
     } else if (fn.forcePure) {
       // //@ pure but body can't be auto-converted — emit function by method
@@ -2506,6 +2782,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
         ensures: fn.ensures.map(transformExpr),
         decreases: fn.decreases ? transformExpr(fn.decreases) : null,
         methodBody,
+        reveals: fn.reveals,
       });
     }
   }
@@ -2562,7 +2839,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
     // since loom's default loop-exit fact `¬guard` does not hold across a break.
     if (_opts.backend === "lean" && !pureDefNames.has(fn.name)) {
       body = matchToIfChains(body);
-      const resultInvariants = fn.ensures.map(e => replaceVar(transformExpr(e), "\\result", { kind: "var", name: "_loopRet" }));
+      const resultInvariants = (retVar: string) => fn.ensures.map(e => replaceVar(transformExpr(e), "\\result", { kind: "var", name: retVar }));
       body = eliminateReturnInLoops(body, fn.returnTy, resultInvariants);
       requireDoneWithForBreaks(body, fn.name);
     }
@@ -2587,6 +2864,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
       ensures,
       decreases: fn.decreases ? transformExpr(fn.decreases) : null,
       body,
+      reveals: fn.reveals,
     };
   });
 

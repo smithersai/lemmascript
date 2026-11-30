@@ -3,9 +3,12 @@
  * decisions: Bool-vs-Prop connectives, dropping Repr/DecidableEq for
  * opaque-tainted types, discriminator/destructor lowering, method dispatch,
  * and support-import selection.
+ *
+ * @since 0.1.0
  */
 
 import type { Expr, Stmt, Decl, Module, MatchPattern } from "./ir.js";
+import { isRegexTestName } from "./regex.js";
 import { anyExpr, usesNameInDecl, patternBinders } from "./ir.js";
 import type { Ty } from "./typedir.js";
 import { freshName, freshNameWhere } from "./names.js";
@@ -271,6 +274,7 @@ function emitMethodCall(tyKind: string, method: string, monadic: boolean, obj: s
       if (args.length !== 1) throw new Error("Lean string.indexOf does not support a position argument");
       return `JSString.indexOf ${obj} ${args[0]}`;
     }
+    if (method === "lastIndexOf") throw new Error("Lean string.lastIndexOf is unsupported; use the Dafny backend");
     if (method === "slice")   return `JSString.slice ${obj} ${args[0]} ${args[1]}`;
   }
   // Map methods
@@ -418,9 +422,13 @@ function emitExpr(e: Expr, parentPrec?: number): string {
       const childPrec = e.op === "↔" ? prec(e.op) + 1 : prec(e.op);
       // `-`, `/`, `%` are left-associative and non-associative, so an equal-
       // precedence right operand must be parenthesized: `a - (b - c)` would
-      // otherwise emit as `a - b - c`, i.e. `(a - b) - c`.
+      // otherwise emit as `a - b - c`, i.e. `(a - b) - c`. `*` associates with
+      // itself but not with integer `/` or `%`: `a * (b / c)` must not emit as
+      // `a * b / c`, i.e. `(a * b) / c`.
       const rightPrec = e.op === "↔" ? childPrec
-        : ["-", "/", "%"].includes(e.op) ? prec(e.op) + 1 : childPrec;
+        : ["-", "/", "%"].includes(e.op) ? prec(e.op) + 1
+        : e.op === "*" && e.right.kind === "binop" && ["/", "%"].includes(e.right.op) ? prec(e.op) + 1
+        : childPrec;
       const s = `${wrapOperand(e.left, childPrec)} ${op} ${wrapOperand(e.right, rightPrec)}`;
       return (parentPrec !== undefined && prec(e.op) < parentPrec) ? `(${s})` : s;
     }
@@ -463,6 +471,7 @@ function emitExpr(e: Expr, parentPrec?: number): string {
       // `multiset(a) == multiset(b)`; the Lean image is `a.toList ~ b.toList`,
       // which mathlib's `List.Perm` provides (reflexivity, symmetry,
       // `perm_append_comm`, and `Perm.count_eq` for the count-invariance payoff).
+      if (isRegexTestName(e.fn)) throw new Error("a regular expression test is supported on the Dafny backend only");
       if (e.fn === "Perm" && args.length === 2) return `(${args[0]}.toList).Perm (${args[1]}.toList)`;
       return `${e.fn} ${args.join(" ")}`;
     }
@@ -585,6 +594,7 @@ function emitStmt(s: Stmt, indent: number): string {
     case "ghostAssign": return `${pad}${escapeName(s.target)} := ${emitExpr(s.value)}`;
     case "assert": {
       if (s.assumed) throw new Error("//@ assume: not supported in Lean backend.");
+      if (s.witness !== undefined) throw new Error("//@ assert ... by exists(...): not supported in Lean backend.");
       // WPGen.assert needs a Prop; bare Bool expressions (`k in m` → `.contains`,
       // method calls, vars) lack a matching WPGen instance and silently fall back
       // to WPGen.default, which drops the assertion. Coerce to Prop via `= true`.
@@ -830,6 +840,7 @@ function emitDecl(d: Decl): string {
       throw new Error(`Lean class support not yet implemented: ${d.name}`);
 
     case "const":
+      if (d.value === null) throw new Error(`Lean backend: constant '${d.name}' is declared without a value`);
       return `def ${escapeName(d.name)} : ${tyToLean(d.type)} := ${emitExpr(d.value)}`;
 
     case "extern": {
@@ -840,13 +851,13 @@ function emitDecl(d: Decl): string {
       }
       // Mirror Dafny's `function {:axiom}`: an uninterpreted total function.
       // In Lean that is an `opaque` declaration (sound — it commits to no body,
-      // only to the type being inhabited). Any `requires`/`ensures` the source
-      // carried become a characterizing `axiom`; `\result` was already replaced
+      // only to the type being inhabited). Nonempty postconditions become a
+      // characterizing `axiom` under the preconditions; `\result` was already replaced
       // by the call expression in the transform, so ensures reference `name args`.
       const tp = d.typeParams.length > 0 ? ` {${d.typeParams.join(" ")} : Type}` : "";
       const params = d.params.map(p => `(${escapeName(p.name)} : ${tyToLean(p.type)})`).join(" ");
       const sig = `opaque ${escapeName(d.name)}${tp}${params ? ` ${params}` : ""} : ${tyToLean(d.returnType)}`;
-      if (d.requires.length === 0 && d.ensures.length === 0) return sig;
+      if (d.ensures.length === 0) return sig;
       // Spec axiom: ∀ params, req1 → … → (ens1 ∧ … ∧ ensN). Tagged `@[grind]` so
       // the proof automation can use it, matching the ghost-function convention.
       // Parenthesize each clause: an unwrapped `∀ k, P` would otherwise swallow
@@ -884,7 +895,11 @@ function emitPureExpr(e: Expr, indent: number): string {
 // ── File emission ────────────────────────────────────────────
 
 /** Reset per-module emitter state. Call once per module before the types file
- *  (not between types and def — the def file reads the types file's registries). */
+ *  (not between types and def — the def file reads the types file's registries).
+ *
+ * @since 0.1.0
+ * @category utilities
+ */
 export function resetLeanModule(): void {
   _resultName = "res";
   _unionCtors.clear();
@@ -898,6 +913,12 @@ export function resetLeanModule(): void {
   _boolCtx = false;
 }
 
+/**
+ * Render a backend IR module as Lean source.
+ *
+ * @since 0.1.0
+ * @category utilities
+ */
 export function emitLeanFile(file: Module): string {
   _needsJSString = false;
   _needsUnknown = false;

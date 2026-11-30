@@ -3,10 +3,15 @@
  *
  * Produces structured AST nodes, not strings.
  * The only strings are //@ annotation expressions (parsed later by specparser).
+ *
+ * @since 0.1.0
  */
 
+import { recognizeBuiltin } from "./builtins.js";
+import { desugarMessageUnions } from "./message-union.js";
+import { RegexRefused, regexTestName } from "./regex.js";
 import { Project, Node, FunctionDeclaration, InterfaceDeclaration, SourceFile, TypeAliasDeclaration, Type, SyntaxKind, Expression, ElementAccessExpression, ScriptTarget, VariableDeclaration, ts } from "ts-morph";
-import type { TypeDeclInfo, VariantInfo } from "./types.js";
+import type { FieldInfo, TypeDeclInfo, VariantInfo } from "./types.js";
 import { initTypeParser } from "./types.js";
 import type { RawExpr, RawStmt, RawFunction, RawModule, RawClass, RawConst, RawGhostLet, RawGhostAssign } from "./rawir.js";
 import { normalizeBigIntLiteral } from "./rawir.js";
@@ -40,6 +45,8 @@ function withHavocKey<T>(key: string | null, fn: () => T): T {
  *  after project defaults and source overrides.
  *  Cleared at the start of every `extractModule`. */
 const _externs = new Map<string, import("./rawir.js").RawExtern>();
+/** Constants a copied cross-file contract names from its own module, by the name the contract reads. */
+const _externContractConsts = new Map<string, VariableDeclaration>();
 /** Signature types of *kept* externs, for the imported-type resolver: a type
  *  reachable ONLY through an imported function's signature (e.g. an extern
  *  returning PresentFact that no local signature mentions) must still be
@@ -64,9 +71,11 @@ let _validateDependency: (source: SourceFile) => void = () => {};
 let _destrCounter = 0;
 
 /** Register the call's callee as a cross-file extern if applicable, then
- *  walk the source declaration's body for nested cross-file calls (so the
- *  lifted `requires`/`ensures` see all the symbols they reference). Idempotent
- *  via the `_externs` dedup. */
+ *  walk the source declaration's body for nested calls outside the module being
+ *  extracted (so the lifted `requires`/`ensures` see all the symbols they
+ *  reference). A helper beside the callee, in the callee's own file, is such a
+ *  call: nested calls are judged against `sourceFile`, the extracted module,
+ *  never against the callee's file. Idempotent via the `_externs` dedup. */
 function registerExternIfCrossFile(
   callee: import("ts-morph").PropertyAccessExpression | import("ts-morph").Identifier,
   sourceFile: SourceFile,
@@ -75,6 +84,7 @@ function registerExternIfCrossFile(
   const ext = detectCrossFileExtern(callee, sourceFile, sigTypes);
   if (!ext || _externs.has(ext.qualified)) return;
   _externs.set(ext.qualified, ext);
+  registerContractConstants(callee, ext, sourceFile);
   // Only now that the extern is kept do its signature types become resolver
   // seeds — see `_externSigTypes`.
   _externSigTypes.push(...sigTypes);
@@ -88,15 +98,135 @@ function registerExternIfCrossFile(
     d => d.getSourceFile().getFilePath() !== sourceFile.getFilePath(),
   );
   if (!sourceDecl) return;
-  const sourceSF = sourceDecl.getSourceFile();
   const body = (sourceDecl as any).getBody?.();
   if (!body) return;
   for (const inner of body.getDescendantsOfKind(SyntaxKind.CallExpression)) {
     const innerCallee = inner.getExpression();
     if (Node.isPropertyAccessExpression(innerCallee) || Node.isIdentifier(innerCallee)) {
-      registerExternIfCrossFile(innerCallee, sourceSF);
+      registerExternIfCrossFile(innerCallee, sourceFile);
     }
   }
+}
+
+/** A module-level const another module may copy: a non-function value with a type the extractor reads. */
+function copyableConst(decl: VariableDeclaration): boolean {
+  if (decl.getSourceFile().getFilePath().endsWith(".d.ts")) return false;
+  const list = decl.getParent();
+  if (!Node.isVariableDeclarationList(list) || !(list.getFlags() & 2 /* const */)) return false;
+  if (!Node.isVariableStatement(list.getParent())) return false;
+  const init = decl.getInitializer();
+  if (!init || Node.isArrowFunction(init) || Node.isFunctionExpression(init)) return false;
+  return !typeToString(decl.getType()).startsWith("__");
+}
+
+/** A copied contract keeps the meaning it has in its own module: every module-level constant of that module it
+ *  names (not as a field) is declared beside it, as `importedConstants` declares a named import. */
+function registerContractConstants(
+  callee: import("ts-morph").PropertyAccessExpression | import("ts-morph").Identifier,
+  ext: import("./rawir.js").RawExtern,
+  sourceFile: SourceFile,
+): void {
+  let symbol = callee.getSymbol();
+  const aliased = symbol?.getAliasedSymbol();
+  if (aliased) symbol = aliased;
+  const home = symbol?.getDeclarations().find(d => d.getSourceFile().getFilePath() !== sourceFile.getFilePath())?.getSourceFile();
+  if (!home) return;
+  const text = [...ext.requires, ...ext.ensures].join("\n");
+  for (const statement of home.getVariableStatements()) {
+    for (const decl of statement.getDeclarations()) {
+      const name = decl.getName();
+      if (!new RegExp(`(?<![.\\w$])${name.replace(/\$/g, "\\$")}(?![\\w$])`).test(text)) continue;
+      if (copyableConst(decl)) {
+        const prior = _externContractConsts.get(name);
+        if (prior && prior !== decl) {
+          throw new Error(`imported const '${name}' from ${home.getBaseName()} collides with another contract's constant in ${prior.getSourceFile().getBaseName()}`);
+        }
+        _externContractConsts.set(name, decl);
+      }
+    }
+  }
+}
+
+/** Whether `name` in `sourceFile` is `decl` itself, declared or imported by name. */
+function sameConstant(sourceFile: SourceFile, name: string, decl: VariableDeclaration): boolean {
+  for (const imp of sourceFile.getImportDeclarations()) {
+    for (const spec of imp.getNamedImports()) {
+      const local = spec.getAliasNode() ?? spec.getNameNode();
+      if (local.getText() === name && crossFileConst(local, sourceFile.getFilePath()) === decl) return true;
+    }
+  }
+  return false;
+}
+
+/** The const declaration an identifier names, when it lives in another module. */
+function crossFileConst(id: Node, currentPath: string): VariableDeclaration | undefined {
+  let symbol = id.getSymbol();
+  const aliased = symbol?.getAliasedSymbol();
+  if (aliased) symbol = aliased;
+  const decl = symbol?.getDeclarations().find(Node.isVariableDeclaration);
+  if (!decl || decl.getSourceFile().getFilePath() === currentPath) return undefined;
+  const list = decl.getParent();
+  if (!Node.isVariableDeclarationList(list) || !(list.getFlags() & 2 /* const */)) return undefined;
+  const init = decl.getInitializer();
+  // A project's own declaration file (VibeLang's emitted `.d.vibe.ts` of a module outside the subset, not a package's
+  // typings) declares a constant without its value: a fixed value of its type that nothing reveals.
+  if (decl.getSourceFile().getFilePath().endsWith(".d.ts")) {
+    if (init || decl.getSourceFile().isInNodeModules() || decl.getSourceFile().isFromExternalLibrary()) return undefined;
+    if (decl.getType().getCallSignatures().length > 0) return undefined;
+    // A value with a type of the same name (`Message`: a Foldkit union's constructors beside its type) is read as the
+    // type, never as a constant (fixtures/update-returns).
+    if (symbol?.getDeclarations().some(d => Node.isTypeAliasDeclaration(d) || Node.isInterfaceDeclaration(d))) return undefined;
+    return decl;
+  }
+  if (!init || Node.isArrowFunction(init) || Node.isFunctionExpression(init)) return undefined;
+  if (decl.getType().getCallSignatures().length > 0) return undefined;
+  return decl;
+}
+
+/** Constants a module imports by name from other modules, with the constants
+ *  their initializers read, in dependency order. Each is copied under the name
+ *  it is read by (`import { A as B }` declares `B`), so a contract or body that
+ *  reads it resolves to the declared value. A copied name that collides with a
+ *  different constant is refused rather than merged. */
+function importedConstants(sourceFile: SourceFile, localNames: ReadonlySet<string>,
+  named = true, extra: ReadonlyMap<string, VariableDeclaration> = new Map()): RawConst[] {
+  const currentPath = sourceFile.getFilePath();
+  const out: RawConst[] = [];
+  const copied = new Map<string, VariableDeclaration>();
+  const copy = (name: string, decl: VariableDeclaration): void => {
+    const prior = copied.get(name);
+    if (prior === decl) return;
+    if (!prior && localNames.has(name) && sameConstant(sourceFile, name, decl)) return;
+    if (prior || localNames.has(name)) {
+      throw new Error(`imported const '${name}' from ${decl.getSourceFile().getBaseName()} collides with another constant of that name in ${sourceFile.getBaseName()}`);
+    }
+    copied.set(name, decl);
+    _validateDependency(decl.getSourceFile());
+    // A constant of an anonymous type (a generated table: a list of anonymous records) is not copied: it is a fixed
+    // value of a synthesized type that nothing reveals, so a body and a contract read the same table
+    // (fixtures/update-returns).
+    const init = /\b__(?:type|object)\b/.test(typeToString(decl.getType())) ? undefined : decl.getInitializer();
+    for (const id of init?.getDescendantsOfKind(SyntaxKind.Identifier) ?? []) {
+      const dep = crossFileConst(id, currentPath);
+      if (dep) copy(id.getText(), dep);
+    }
+    const tsType = init ? typeToString(decl.getType()) : localTypeText(decl.getType(), name, decl);
+    out.push({ name, tsType, value: init ? extractExpr(init as Expression) : null });
+    // The constant's type (`ReadonlyArray<Step>`) is declared in its own module: resolve it like an extern's signature
+    // type, or its record literals are built as another record that shares a field (fixtures/update-returns/names.ts).
+    _externSigTypes.push({ type: decl.getType(), node: decl.getTypeNode() ?? decl });
+  };
+  for (const imp of named ? sourceFile.getImportDeclarations() : []) {
+    if (imp.isTypeOnly()) continue;
+    for (const spec of imp.getNamedImports()) {
+      if (spec.isTypeOnly()) continue;
+      const local = spec.getAliasNode() ?? spec.getNameNode();
+      const decl = crossFileConst(local, currentPath);
+      if (decl) copy(local.getText(), decl);
+    }
+  }
+  for (const [name, decl] of extra) copy(name, decl);
+  return out;
 }
 
 function detectCrossFileExtern(
@@ -120,8 +250,11 @@ function detectCrossFileExtern(
   const externalDecl = decls.find(d => d.getSourceFile().getFilePath() !== currentPath);
   if (!externalDecl) return null;
   // Skip stdlib / typings — those have built-in dispatch elsewhere or are
-  // genuinely out of LS's verification model.
-  if (externalDecl.getSourceFile().getFilePath().endsWith(".d.ts")) return null;
+  // genuinely out of LS's verification model. A project's own declaration file
+  // (VibeLang's emitted declaration of a module outside the subset) declares the
+  // project's values without bodies: each is an opaque extern (fixtures/host-extern).
+  const externalFile = externalDecl.getSourceFile();
+  if (externalFile.getFilePath().endsWith(".d.ts") && (externalFile.isInNodeModules() || externalFile.isFromExternalLibrary())) return null;
   const sig = callee.getType().getCallSignatures()[0];
   if (!sig) return null;
   // Includes global declarations selected by TypeScript without an import edge.
@@ -137,13 +270,51 @@ function detectCrossFileExtern(
   // NoTruncation: a wide expansion (e.g. an alias for a large string-literal
   // union, not importable at the call site) must print whole — a truncated
   // union is unparseable and synthesizes an opaque decl named by its own text.
-  const externTypeText = (t: Type) =>
-    t.getText(callee, ts.TypeFormatFlags.UseAliasDefinedOutsideCurrentScope | ts.TypeFormatFlags.NoTruncation);
-  const params = sig.getParameters().map(p => ({
+  // A type the printer can only spell as its structure (an Effect Schema value type, `typeof Model.Type`) has no
+  // name at the call site: the callee's own written type names it (`model: Model`), a plain reference the resolver
+  // declares from the callee's type nodes; otherwise it is read by the datatype that models it.
+  // A type a host library declares is the opaque `Host`. A type printed at the call site names another module's
+  // type through the caller's namespace import (`Decide.Screen`); the declaration is extracted under its own name.
+  const namespaces = sourceFile.getImportDeclarations().map(i => i.getNamespaceImport()?.getText()).filter((n): n is string => n !== undefined);
+  const unqualified = (text: string) => namespaces.reduce((out, n) => out.replace(new RegExp(String.raw`\b${n}\.(?=[A-Za-z_])`, "g"), ""), text);
+  // An anonymous object type with no written name (a declared projection's result, `screenOf(model): { … }`) is a
+  // record synthesized from `hint`, which the structural merge matches to a declared one (fixtures/update-shapes).
+  const externTypeText = (t: Type, written?: Node, hint?: string) => {
+    if (hostDeclared(withoutReadonly(t))) return HOST_TYPE;
+    const printed = unqualified(t.getText(callee, ts.TypeFormatFlags.UseAliasDefinedOutsideCurrentScope | ts.TypeFormatFlags.NoTruncation));
+    if (!printed.includes("{")) return printed;
+    if (written && Node.isTypeReference(written) && written.getTypeArguments().length === 0) return written.getTypeName().getText().replace(/^.*\./, "");
+    const text = typeToString(t);
+    return hint !== undefined && /\b__(?:type|object)\b/.test(text) ? localTypeText(withoutReadonly(t), hint, callee) : text;
+  };
+  // A parameter of an anonymous object type, as a project declaration states a Foldkit command's arguments, is a
+  // record named after the extern (`PingArgs`; `{}` is the record with no fields), so the call's object literal is
+  // built as that record.
+  const calleeName = (Node.isPropertyAccessExpression(callee) ? `${callee.getExpression().getText()}_${callee.getName()}` : callee.getText()).replace(/\./g, "_");
+  // Only for a value a project's declaration file declares: a proved module's function keeps its parameters' own
+  // types (`model: Model`), which an argument record would replace.
+  const declaredValue = externalFile.getFilePath().endsWith(".d.ts");
+  const argsRecord = (t: Type, index: number): string | null => {
+    const u = withoutReadonly(t);
+    if (!declaredValue || _synthArrayUnions === null || !u.isObject() || u.isArray() || u.isTuple() || u.getCallSignatures().length > 0 || hostDeclared(u)) return null;
+    const symbolName = u.getSymbol()?.getName();
+    if ((symbolName !== undefined && !symbolName.startsWith("__")) || u.getAliasSymbol() !== undefined) return null;
+    const hint = typeName(`${calleeName.charAt(0).toUpperCase()}${calleeName.slice(1)}${index === 0 ? "" : index + 1}Args`);
+    if (u.getProperties().length > 0) return localTypeText(u, hint, callee);
+    if (u.getStringIndexType() !== undefined || u.getNumberIndexType() !== undefined) return null;
+    if (!_synthArrayUnions.some(d => d.name === hint)) {
+      _synthArrayUnions.push({ name: hint, kind: "record", fields: [] });
+      _synthesizedNames.add(hint);
+    }
+    return hint;
+  };
+  const declaration = sig.getDeclaration() as Node & { getReturnTypeNode?: () => Node | undefined };
+  const params = sig.getParameters().map((p, index) => ({
     name: p.getName(),
-    tsType: externTypeText(p.getTypeAtLocation(callee)),
+    tsType: argsRecord(p.getTypeAtLocation(callee), index)
+      ?? externTypeText(p.getTypeAtLocation(callee), (p.getDeclarations()[0] as { getTypeNode?: () => Node | undefined } | undefined)?.getTypeNode?.()),
   }));
-  const returnType = externTypeText(sig.getReturnType());
+  const returnType = externTypeText(sig.getReturnType(), declaration?.getReturnTypeNode?.(), declaredValue ? typeName(`${calleeName.charAt(0).toUpperCase()}${calleeName.slice(1)}Result`) : undefined);
   for (const p of sig.getParameters()) {
     sigTypesOut.push({ type: p.getTypeAtLocation(callee), node: callee });
   }
@@ -173,6 +344,87 @@ function detectCrossFileExtern(
   const ensures = annots.filter(a => a.kind === "ensures").map(a => a.expr);
   const impure = externIsImpure(externalDecl, qualified);
   return { qualified, flat, typeParams, params, returnType, requires, ensures, impure };
+}
+
+/** `...(c ? { a: 1 } : { b: 2 })`: both branches must be plain named-field object
+ *  literals. Each named field becomes a conditional over the spread's accumulator.
+ *  Anything else stays a `recordMerge`. */
+function conditionalSpreadBranches(node: Node): { cond: RawExpr; names: string[]; then: Map<string, RawExpr>; else: Map<string, RawExpr> } | null {
+  let expr = node;
+  while (Node.isParenthesizedExpression(expr)) expr = expr.getExpression();
+  if (!Node.isConditionalExpression(expr)) return null;
+  const literal = (branch: Node): Map<string, RawExpr> | null => {
+    let e = branch;
+    while (Node.isParenthesizedExpression(e)) e = e.getExpression();
+    if (!Node.isObjectLiteralExpression(e)) return null;
+    const out = new Map<string, RawExpr>();
+    for (const prop of e.getProperties()) {
+      if (Node.isShorthandPropertyAssignment(prop)) out.set(prop.getName(), { kind: "var", name: prop.getName() });
+      else if (Node.isPropertyAssignment(prop) && !Node.isComputedPropertyName(prop.getNameNode()) && prop.getInitializer()) {
+        out.set(prop.getName(), extractExpr(prop.getInitializer()!));
+      } else return null;
+    }
+    return out;
+  };
+  const whenTrue = literal(expr.getWhenTrue());
+  const whenFalse = literal(expr.getWhenFalse());
+  if (!whenTrue || !whenFalse) return null;
+  return { cond: extractExpr(expr.getCondition()), names: [...new Set([...whenTrue.keys(), ...whenFalse.keys()])], then: whenTrue, else: whenFalse };
+}
+
+/** `X.match(value, { Tag: ({ field }) => result, … })` in return position, where the
+ *  table names exactly the `_tag` values of `value`'s union: read as a `switch`. */
+function taggedMatchStatement(node: Node, line: number, input?: RawExpr): RawStmt | null {
+  if (!Node.isCallExpression(node)) return null;
+  const callee = node.getExpression();
+  if (!Node.isPropertyAccessExpression(callee) || callee.getName() !== "match") return null;
+  const args = node.getArguments();
+  if (args.length !== 2) return null;
+  const [valueNode, table] = args;
+  if (!Node.isObjectLiteralExpression(table)) return null;
+  const members = (valueNode as Expression).getType().getUnionTypes();
+  const tags = members.map(m => m.getProperty("_tag")?.getTypeAtLocation(valueNode));
+  if (members.length === 0 || tags.some(t => !t?.isStringLiteral())) return null;
+  const expected = new Set(tags.map(t => t!.getLiteralValue() as string));
+  const arms = table.getProperties();
+  if (arms.length !== expected.size) return null;
+  const scrutinee = input ?? extractExpr(valueNode as Expression);
+  const cases: { label: string; body: RawStmt[] }[] = [];
+  for (const arm of arms) {
+    if (!Node.isPropertyAssignment(arm) || !expected.has(arm.getName())) return null;
+    const fn = arm.getInitializer();
+    if (!fn || !Node.isArrowFunction(fn)) return null;
+    const params = fn.getParameters();
+    if (params.length > 1) return null;
+    const body: RawStmt[] = [];
+    if (params.length === 1) {
+      const pattern = params[0]!.getNameNode();
+      // `Measured: (box) => …`: the whole payload, a record of the variant's fields; a declared record of the same
+      // structure (`Box`) is that record (fixtures/update-shapes).
+      if (Node.isIdentifier(pattern)) {
+        const payload = params[0]!.getType();
+        const fields = payload.getProperties().filter(f => f.getName() !== "_tag")
+          .map(f => ({ name: f.getName(), value: { kind: "field", obj: scrutinee, field: f.getName() } as RawExpr }));
+        body.push({ kind: "let", name: pattern.getText(), mutable: false,
+          tsType: localTypeText(payload, typeName(arm.getName(), pattern.getText()), params[0]!), init: { kind: "record", spread: null, fields }, line });
+      } else if (!Node.isObjectBindingPattern(pattern)) throw new Error(`Tagged match arm ${arm.getName()} at line ${line}: destructure the message in the parameter`);
+      else for (const element of pattern.getElements()) {
+        if (element.getDotDotDotToken()) throw new Error(`Tagged match arm ${arm.getName()} at line ${line}: rest binding is not supported`);
+        const field = element.getPropertyNameNode()?.getText() ?? element.getName();
+        const read: RawExpr = { kind: "field", obj: scrutinee, field };
+        const fallback = element.getInitializer();
+        body.push({
+          kind: "let", name: element.getName(), mutable: false, tsType: typeToString(element.getType()),
+          init: fallback ? { kind: "nullish", left: read, right: extractExpr(fallback) } : read, line,
+        });
+      }
+    }
+    const result = fn.getBody();
+    if (Node.isBlock(result)) body.push(...extractStmts(result.getStatements()));
+    else body.push({ kind: "return", value: extractExpr(result as Expression), line });
+    cases.push({ label: arm.getName(), body });
+  }
+  return { kind: "switch", expr: scrutinee, discriminant: "_tag", cases, defaultBody: [], line };
 }
 
 /** Build a concat-tree from a mixed list of literal and SpreadElement nodes.
@@ -349,7 +601,29 @@ function _eraseGenerics(tsType: string): string {
   }
   if (tsType.endsWith("[]")) return _eraseGenerics(tsType.slice(0, -2)) + "[]";
   if (_typeParamMap.has(tsType)) return _typeParamMap.get(tsType)!;
-  return tsType;
+  // Inside a type expression (`ReadonlyArray<T>`, `readonly T[]`, `Map<K, T>`,
+  // `[T, number]`) the parameter is one identifier token. Leave property names
+  // (`{ T: number }`) and qualified names (`NS.T`) alone.
+  return tsType.replace(/[A-Za-z_$][\w$]*/g, (token, offset: number, text: string) => {
+    const bound = _typeParamMap.get(token);
+    if (bound === undefined) return token;
+    if (text[offset - 1] === "." || /^\s*\??\s*:/.test(text.slice(offset + token.length))) return token;
+    return bound;
+  });
+}
+
+/** The literal pattern `node` is, or the one a module `const` it names was initialized with. */
+function regexLiteralOf(node: Node): { source: string; flags: string } | null {
+  let literal: Node | undefined = node;
+  if (Node.isIdentifier(node)) {
+    const declaration = node.getSymbol()?.getDeclarations()[0];
+    literal = declaration && Node.isVariableDeclaration(declaration) && declaration.getVariableStatement()?.getDeclarationKind() === "const"
+      ? declaration.getInitializer() : undefined;
+  }
+  if (!literal || !Node.isRegularExpressionLiteral(literal)) return null;
+  const text = literal.getText();
+  const end = text.lastIndexOf("/");
+  return { source: text.slice(1, end), flags: text.slice(end + 1) };
 }
 
 function extractExpr(node: Expression): RawExpr {
@@ -424,6 +698,18 @@ function extractExpr(node: Expression): RawExpr {
   // Non-`?` continuation of an existing optChain extends the chain (no new
   // short-circuit, just keep evaluating after the prior `?` succeeded).
   if (Node.isPropertyAccessExpression(node)) {
+    // `State.startIntent`: a constant another module exports, read through a namespace import, is that constant,
+    // copied here as `State_startIntent` (fixtures/update-shapes).
+    const namespace = node.getExpression();
+    if (_currentSourceFile && Node.isIdentifier(namespace) && !node.hasQuestionDotToken()
+        && (namespace.getSymbol()?.getDeclarations() ?? []).some(Node.isNamespaceImport)) {
+      const decl = crossFileConst(node.getNameNode(), _currentSourceFile.getFilePath());
+      if (decl) {
+        const flat = `${namespace.getText()}_${node.getName()}`;
+        _externContractConsts.set(flat, decl);
+        return { kind: "var", name: flat };
+      }
+    }
     const obj = extractExpr(node.getExpression());
     const field = node.getName();
     if (node.hasQuestionDotToken()) {
@@ -454,6 +740,24 @@ function extractExpr(node: Expression): RawExpr {
   if (Node.isCallExpression(node)) {
     // Object.fromEntries(map) → identity (Map IS Record in Dafny)
     const callee = node.getExpression();
+    // A match may occur in an expression (`withCommands(Message.match(...))`, an array element, arithmetic).
+    // Keep its typed switch in an immediately invoked lambda. Bind the input as an argument so even an impure
+    // input expression is evaluated once, outside the lambda, and cannot be re-read by payload projections.
+    if (Node.isPropertyAccessExpression(callee) && callee.getName() === "match") {
+      const name = freshName(`_matched${_destrCounter++}`);
+      const tagged = taggedMatchStatement(node, node.getStartLineNumber(), { kind: "var", name });
+      if (tagged) {
+        const argument = node.getArguments()[0] as Expression;
+        return {
+          kind: "call",
+          fn: {
+            kind: "lambda", matchExpression: true, params: [{ name, tsType: typeToString(argument.getType()) }],
+            body: [tagged], returnTsType: localTypeText(node.getType(), "MatchResult", node),
+          },
+          args: [extractExpr(argument)],
+        };
+      }
+    }
     if (Node.isPropertyAccessExpression(callee) &&
         callee.getExpression().getText() === "Object" &&
         callee.getName() === "fromEntries" &&
@@ -471,6 +775,68 @@ function extractExpr(node: Expression): RawExpr {
         const combined = buildSpreadConcat(argNodes);
         const fnName = callee.getName() === "max" ? "MaxOfSeq" : "MinOfSeq";
         return { kind: "call", fn: { kind: "var", name: fnName }, args: [combined] };
+      }
+    }
+    // `Message.Tag(payload)`, a Foldkit message union's constructor: the call's type is a `_tag` union with a member
+    // `Tag`, so it is the variant literal `{ _tag: "Tag", …payload }`, built by its typed context
+    // (fixtures/update-returns).
+    if (Node.isPropertyAccessExpression(callee) && node.getArguments().length <= 1) {
+      const result = node.getType();
+      const members = result.isUnion() ? result.getUnionTypes() : [result];
+      const tag = callee.getName();
+      const variant = members.find(m => m.getProperty("_tag")?.getTypeAtLocation(node).getLiteralValue() === tag);
+      const payload = node.getArguments()[0];
+      if (variant && members.every(m => m.getProperty("_tag") !== undefined) && (!payload || Node.isObjectLiteralExpression(payload))) {
+        const fields: { name: string; value: RawExpr }[] = [{ name: "_tag", value: { kind: "str", value: tag } }];
+        for (const prop of payload && Node.isObjectLiteralExpression(payload) ? payload.getProperties() : []) {
+          if (Node.isShorthandPropertyAssignment(prop)) fields.push({ name: prop.getName(), value: { kind: "var", name: prop.getName() } });
+          else if (Node.isPropertyAssignment(prop) && Node.isIdentifier(prop.getNameNode())) fields.push({ name: prop.getName(), value: extractExpr(prop.getInitializerOrThrow()) });
+          else throw new Error(`a message constructor's payload must name its fields: ${node.getText()}`);
+        }
+        return { kind: "record", spread: null, fields };
+      }
+    }
+    // `text.split(/\s+/)`: a split on a regular-expression literal is an opaque extern of the receiver and its other
+    // arguments, one per pattern, typed by the call: equal inputs give equal results, and nothing more is assumed
+    // (fixtures/update-returns). Every other method given a regular expression is still refused by name below.
+    const regexArg = node.getArguments().findIndex(a => Node.isRegularExpressionLiteral(a));
+    if (Node.isPropertyAccessExpression(callee) && callee.getName() === "split" && regexArg === 0 && callee.getExpression().getType().isString()) {
+      const literal = `${callee.getName()} ${node.getArguments()[regexArg]!.getText()}`;
+      const others = node.getArguments().filter((_, i) => i !== regexArg);
+      let name = _regexMethodNames.get(literal);
+      if (!name) {
+        name = `Regex_${_regexMethodNames.size + 1}_${callee.getName()}`;
+        _regexMethodNames.set(literal, name);
+        _externs.set(name, {
+          qualified: name, flat: name, typeParams: [],
+          params: [{ name: "text", tsType: "string" }, ...others.map((a, i) => ({ name: `arg${i}`, tsType: _eraseGenerics(typeToString(a.getType())) }))],
+          returnType: _eraseGenerics(typeToString(node.getType())), requires: [], ensures: [], impure: false,
+        });
+      }
+      return { kind: "call", fn: { kind: "var", name }, args: [extractExpr(callee.getExpression()), ...others.map(a => extractExpr(a as Expression))] };
+    }
+    // `text.toWellFormed()`, `text.padStart(2, "0")`: a pure, locale-independent string method LemmaScript does not
+    // model is an opaque extern of the receiver and its arguments, one per method, typed by the call.
+    if (Node.isPropertyAccessExpression(callee) && callee.getExpression().getType().isString()
+        && OPAQUE_STRING_METHODS.has(callee.getName()) && recognizeBuiltin({ kind: "string" }, callee.getName()) === null) {
+      const name = `String_${callee.getName()}`;
+      const args = node.getArguments();
+      const params = [{ name: "text", tsType: "string" }, ...args.map((a, i) => ({ name: `arg${i}`, tsType: _eraseGenerics(typeToString(a.getType())) }))];
+      const prior = _externs.get(name);
+      if (prior && prior.params.length !== params.length) throw new Error(`String.${callee.getName()} is called with ${args.length} and ${prior.params.length - 1} arguments; give each call the same arity`);
+      if (!prior) _externs.set(name, { qualified: name, flat: name, typeParams: [], params, returnType: _eraseGenerics(typeToString(node.getType())), requires: [], ensures: [], impure: false });
+      return { kind: "call", fn: { kind: "var", name }, args: [extractExpr(callee.getExpression()), ...args.map(a => extractExpr(a as Expression))] };
+    }
+    // `pattern.test(s)` on a literal pattern, or a module constant holding one: the proved matcher of regex.ts. Every
+    // other use of a regular expression is refused by name.
+    if (Node.isPropertyAccessExpression(callee)) {
+      const method = callee.getName();
+      const receiver = regexLiteralOf(callee.getExpression());
+      if (receiver && method === "test" && node.getArguments().length === 1) {
+        return { kind: "call", fn: { kind: "var", name: regexTestName(receiver.source, receiver.flags) }, args: [extractExpr(node.getArguments()[0] as Expression)] };
+      }
+      if (receiver || node.getArguments().some(a => regexLiteralOf(a as Expression))) {
+        throw new RegexRefused(`a regular expression's ${method}(...) is outside the supported subset: only test(s) on a literal pattern`);
       }
     }
     // Auto-extern: if the callee resolves (via ts-morph) to a symbol declared
@@ -622,15 +988,41 @@ function extractExpr(node: Expression): RawExpr {
     // field-wise merge (resolve expands it against the result type), a named field
     // is a record-update on the accumulator, a computed key is a map `.set`.
     let acc: RawExpr | null = null;
+    // A field written again (two conditional spreads that both set it) replaces the earlier entry, whose value the new
+    // one already holds as its fallback: one update per field, as JavaScript keeps the last (spread-same-field.ts).
     const update = (name: string, value: RawExpr) => {
-      acc = acc && acc.kind === "record"
-        ? { kind: "record", spread: acc.spread, fields: [...acc.fields, { name, value }] }
-        : { kind: "record", spread: acc, fields: [{ name, value }] };
+      if (acc && acc.kind === "record") {
+        const written = acc.fields.some(f => f.name === name);
+        acc = { kind: "record", spread: acc.spread, fields: written ? acc.fields.map(f => f.name === name ? { name, value } : f) : [...acc.fields, { name, value }] };
+      } else acc = { kind: "record", spread: acc, fields: [{ name, value }] };
     };
     for (const prop of node.getProperties()) {
       if (Node.isSpreadAssignment(prop)) {
+        const branches = acc === null ? null : conditionalSpreadBranches(prop.getExpression());
+        if (branches) {
+          for (const name of branches.names) {
+            // Project a partial literal directly: a field explicitly built so
+            // far retains its value; a genuinely absent field is undefined.
+            // Building an incomplete generic constructor just to project an
+            // absent field leaves unrelated type parameters unconstrained.
+            const prior = acc as RawExpr;
+            const previousField = (): RawExpr => {
+              if (prior.kind === "record") {
+                const known = [...prior.fields].reverse().find(f => f.name === name);
+                if (known) return known.value;
+                if (!prior.spread) return { kind: "var", name: "undefined" };
+                return { kind: "field", obj: prior.spread, field: name };
+              }
+              return { kind: "field", obj: prior, field: name };
+            };
+            const fieldOf = (literal: Map<string, RawExpr>): RawExpr =>
+              literal.get(name) ?? previousField();
+            update(name, { kind: "conditional", cond: branches.cond, then: fieldOf(branches.then), else: fieldOf(branches.else) });
+          }
+          continue;
+        }
         const s = extractExpr(prop.getExpression());
-        acc = acc === null ? s : { kind: "recordMerge", base: acc, override: s };
+        acc = acc === null ? s : { kind: "recordMerge", base: acc, override: s, line: prop.getStartLineNumber() };
       } else if (Node.isShorthandPropertyAssignment(prop)) {
         const name = prop.getName();
         update(name, { kind: "var", name });
@@ -736,7 +1128,13 @@ function extractExpr(node: Expression): RawExpr {
 // ── Annotation parsing ───────────────────────────────────────
 
 const PREFIX = "//@ ";
-const KEYWORDS = ["requires", "ensures", "contract", "invariant", "decreases", "done_with", "type"] as const;
+const KEYWORDS = ["requires", "ensures", "contract", "invariant", "decreases", "done_with", "type", "reveal"] as const;
+/**
+ * Recognized source annotation keywords.
+ *
+ * @since 0.1.0
+ * @category models
+ */
 export type AnnotKind = (typeof KEYWORDS)[number];
 interface Annotation { kind: AnnotKind; expr: string }
 
@@ -883,6 +1281,8 @@ function extractTypeDecl(decl: TypeAliasDeclaration, extraDecls?: TypeDeclInfo[]
   // (`5 | 15 | 30` → `nat`) and other types LS can't model precisely.
   const override = parseAnnotations(decl).find(a => a.kind === "type");
   if (override) return { name, typeParams: tpField, kind: "alias", aliasOf: override.expr };
+  // A computed record alias has no generic backend record; each reference is instantiated (`localTypeText`).
+  if (computedRecordAliasDeclaration(decl)) return null;
 
   if (type.isUnion()) {
     const members = type.getUnionTypes();
@@ -897,21 +1297,7 @@ function extractTypeDecl(decl: TypeAliasDeclaration, extraDecls?: TypeDeclInfo[]
           const tagType = tagProp?.getTypeAtLocation(decl);
           const tag = tagType?.isStringLiteral() ? String(tagType.getLiteralValue())
             : tagType?.getText() ?? "unknown";
-          const fields: { name: string; tsType: string }[] = [];
-          for (const prop of m.getProperties()) {
-            if (prop.getName() === discriminant) continue;
-            let tsType = typeToString(prop.getTypeAtLocation(decl));
-            const propDecl = prop.getDeclarations()[0];
-            tsType = declaredTypeTextIfBetter(propDecl, tsType);
-            if (propDecl && (propDecl as any).hasQuestionToken?.()) {
-              // Normalize checker output that puts `undefined` first, then
-              // ensure exactly one trailing `| undefined`.
-              if (tsType.startsWith("undefined | ")) tsType = `${tsType.slice("undefined | ".length)} | undefined`;
-              else if (!tsType.includes(" | undefined")) tsType = `${tsType} | undefined`;
-            }
-            fields.push({ name: prop.getName(), tsType });
-          }
-          return { name: tag, fields };
+          return { name: tag, fields: fieldsOf(typeName(name, tag), m, decl, extraDecls, discriminant) };
         });
         return { name, typeParams: tpField, kind: "discriminated-union", discriminant, variants };
       }
@@ -965,7 +1351,27 @@ function extractTypeDecl(decl: TypeAliasDeclaration, extraDecls?: TypeDeclInfo[]
     const elem = type.getArrayElementTypeOrThrow();
     return { name, typeParams: tpField, kind: "alias", aliasOf: `${typeToString(elem)}[]` };
   }
-  if (type.isObject() || type.isIntersection()) return extractRecord(name, type, decl, undefined, extraDecls);
+  // A branded primitive (`string & Brand<"Id">`) is its primitive: the brand is a compile-time tag, not a field.
+  const branded = brandedBase(type);
+  if (branded) return { name, typeParams: tpField, kind: "alias", aliasOf: typeToString(branded) };
+  if (type.isObject() || type.isIntersection()) {
+    // An alias of an anonymous object type (`type Model = typeof Model.Type`, an Effect Schema's value type) names
+    // that type wherever the checker reaches it, a return type or another module's field included.
+    const named = isAnonymousObject(type) ? _anonNames.get(type.compilerType) : undefined;
+    if (named !== undefined && named !== name && !tpField) return { name, kind: "alias", aliasOf: named };
+    const anonymous = isAnonymousObject(type) && named === undefined;
+    if (anonymous) _anonNames.set(type.compilerType, name);
+    const record = extractRecord(name, type, decl, undefined, extraDecls);
+    if (anonymous && record && !tpField) {
+      // TypeScript is structural: a schema's value type inlined elsewhere (a field of another schema's emitted
+      // declaration) is this type. Reached first, it already has a datatype, which this name aliases; otherwise this
+      // record is the datatype a later structurally equal type reuses (`adoptAnonymous`).
+      const same = _anonDecls.find(d => anonShape(d) === anonShape(record));
+      if (same) return { name, kind: "alias", aliasOf: same.name };
+      _anonDecls.push(record);
+    }
+    return record && tpField ? { ...record, typeParams: tpField } : record;
+  }
   // Primitive type alias: type TaskId = number → alias
   const tsType = typeToString(type);
   if (tsType !== name) return { name, kind: "alias", aliasOf: tsType };
@@ -982,58 +1388,337 @@ function extractInterface(decl: InterfaceDeclaration, extraDecls?: TypeDeclInfo[
       if (match) overrides.set(member.getName(), match[1]);
     }
   }
-  return extractRecord(decl.getName(), decl.getType(), decl, overrides, extraDecls);
+  const record = extractRecord(decl.getName(), decl.getType(), decl, overrides, extraDecls);
+  // A generic record keeps its type parameters, as generic unions do.
+  const typeParams = decl.getTypeParameters().map(tp => tp.getName());
+  return record && typeParams.length > 0 ? { ...record, typeParams } : record;
 }
 
 function extractRecord(name: string, type: Type, locationNode: Node, overrides?: Map<string, string>, extraDecls?: TypeDeclInfo[]): TypeDeclInfo | null {
-  const props = type.getProperties();
-  if (props.length === 0) return null;
-  const fields: { name: string; tsType: string }[] = [];
-  for (const prop of props) {
+  if (type.getProperties().length === 0) return null;
+  return { name, kind: "record", fields: fieldsOf(name, type, locationNode, extraDecls, undefined, overrides) };
+}
+
+/** The fields of an object type, each typed as the checker resolved it. `owner` names the datatypes synthesized for the
+ *  anonymous object types, arrays of them and tagged unions of them that the fields hold (`namedTypeString`). */
+function fieldsOf(owner: string, type: Type, locationNode: Node, extraDecls?: TypeDeclInfo[], skip?: string, overrides?: Map<string, string>): FieldInfo[] {
+  const fields: FieldInfo[] = [];
+  for (const prop of type.getProperties()) {
+    if (prop.getName() === skip) continue;
+    // A field typed `never` (Foldkit's `outMessage?: never`) can hold no value.
+    if (prop.getTypeAtLocation(locationNode).isNever()) continue;
     const override = overrides?.get(prop.getName());
     if (override) { fields.push({ name: prop.getName(), tsType: override }); continue; }
 
     const propType = prop.getTypeAtLocation(locationNode);
     let tsType = typeToString(propType);
     const propDecl = prop.getDeclarations()[0];
-    tsType = declaredTypeTextIfBetter(propDecl, tsType);
-    // Optional property: `foo?: T` reports as `T` (ts-morph strips the
-    // `| undefined` from a question-token type). Add it back so the field
-    // resolves to `Optional<T>`.
-    if (propDecl && (propDecl as any).hasQuestionToken?.()) {
+    tsType = declaredTypeTextIfBetter(propDecl, tsType, propType);
+    // Anonymous object types (ts-morph names them `__type`), and arrays, optionals and tagged unions of them, become
+    // synthetic named datatypes the field references by name.
+    if (extraDecls && /\b__(?:type|object)\b/.test(tsType)) {
+      tsType = namedTypeString(propType, typeName(owner, prop.getName()), locationNode, extraDecls);
+    }
+    const literalValues = /^(?:undefined \| )?string(?: \| undefined)?$/.test(tsType) ? literalUnionValues(propType) : undefined;
+    // Optional property: `foo?: T` reports as `T` (ts-morph strips the `| undefined` from a question-token type, and
+    // `exactOptionalPropertyTypes` never adds it). Add it back so the field resolves to `Optional<T>`. A mapped type's
+    // optional key (an Effect Schema `optionalKey`) is optional through its symbol: its declaration is the schema's.
+    // An intersection may merge an optional declaration with a required one; its resolved symbol then decides.
+    const optional = prop.getDeclarations().length > 1 ? prop.hasFlags(ts.SymbolFlags.Optional)
+      : prop.hasFlags(ts.SymbolFlags.Optional) || (propDecl as any)?.hasQuestionToken?.();
+    if (optional) {
       // Normalize checker output that puts `undefined` first, then ensure
       // exactly one trailing `| undefined`.
       if (tsType.startsWith("undefined | ")) tsType = `${tsType.slice("undefined | ".length)} | undefined`;
       else if (!tsType.includes(" | undefined")) tsType = `${tsType} | undefined`;
     }
-
-    // Inline anonymous object types: ts-morph names them __type.
-    // Generate a synthetic named record and reference it by name instead.
-    if (extraDecls && tsType.includes("__type")) {
-      let innerType = propType;
-      let isOptional = false;
-      if (propType.isUnion()) {
-        const uTypes = propType.getUnionTypes();
-        const nonUndef = uTypes.filter(t => !t.isUndefined());
-        if (uTypes.some(t => t.isUndefined()) && nonUndef.length === 1) {
-          innerType = nonUndef[0];
-          isOptional = true;
-        }
-      }
-      if (innerType.isObject() && !innerType.isArray()) {
-        const fName = prop.getName();
-        const synName = name + fName.charAt(0).toUpperCase() + fName.slice(1);
-        const extracted = extractRecord(synName, innerType, locationNode, undefined, extraDecls);
-        if (extracted) {
-          extraDecls.push(extracted);
-          tsType = isOptional ? `${synName} | undefined` : synName;
-        }
-      }
-    }
-
-    fields.push({ name: prop.getName(), tsType });
+    // Without `exactOptionalPropertyTypes` an optional key may hold `undefined`; a `null` value is a present key too.
+    const exact = !!locationNode.getProject().getCompilerOptions().exactOptionalPropertyTypes;
+    const nullish = (propType.isUnion() ? propType.getUnionTypes() : [propType]).some(t => t.isUndefined() || t.isNull());
+    const presence = !optional ? "required" as const : exact && !nullish ? "absent-only" as const : undefined;
+    fields.push({ name: prop.getName(), tsType, ...(literalValues ? { literalValues } : {}), ...(presence ? { presence } : {}) });
   }
-  return { name, kind: "record", fields };
+  return fields;
+}
+
+/** A local's type text, or null for a string-literal union: the local then takes its initializer's type, the union
+ *  it was read from (a field's enum), never a plain string it could not be compared against. */
+function localLetType(type: Type): string | null {
+  return literalUnionValues(type) ? null : _eraseGenerics(typeToString(type));
+}
+
+/** The members of a union of two or more string literals (`undefined` aside), sorted; otherwise undefined. */
+function literalUnionValues(type: Type): string[] | undefined {
+  if (!type.isUnion()) return undefined;
+  const members = type.getUnionTypes().filter(m => !m.isUndefined() && !m.isNull());
+  if (members.length < 2 || !members.every(m => m.isStringLiteral())) return undefined;
+  return members.map(m => String(m.getLiteralValue())).sort();
+}
+
+/**
+ * One string-literal union is one type however it is written (TypeScript is structural). Unions with the same members
+ * are one enum datatype, the first by name, the others its synonyms (`sameAs`, so lookups by name still find a string
+ * union); an inline union field with those members names it.
+ * A union no alias names stays `string`, as before.
+ */
+function unifyLiteralUnions(typeDecls: TypeDeclInfo[], functions: RawFunction[]): void {
+  const key = (values: string[]) => JSON.stringify([...values].sort());
+  const canonical = new Map<string, string>();
+  const unions = typeDecls.filter(d => d.kind === "string-union" && !d.typeParams && d.values).sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+  for (const d of unions) {
+    const k = key(d.values!);
+    const first = canonical.get(k);
+    if (first === undefined) { canonical.set(k, d.name); continue; }
+    d.sameAs = first;
+  }
+  for (const d of typeDecls) {
+    for (const f of [...(d.fields ?? []), ...(d.variants ?? []).flatMap(v => v.fields)]) {
+      const name = f.literalValues ? canonical.get(key(f.literalValues)) : undefined;
+      if (name !== undefined) f.tsType = f.tsType.replace(/\bstring\b/, name);
+      delete f.literalValues;
+    }
+  }
+  for (const p of functions.flatMap(fn => fn.params)) {
+    const name = p.literalValues ? canonical.get(key(p.literalValues)) : undefined;
+    if (name !== undefined) p.tsType = p.tsType.replace(/\bstring\b/, name);
+    delete p.literalValues;
+  }
+}
+
+/**
+ * TypeScript types are structural: a schema's value type (`typeof Model.Type`) gives `Model`'s `client` field an
+ * anonymous type with exactly the structure of a declared `Client`, and a function taking a `Client` accepts it. Dafny
+ * datatypes are nominal, so a record or tagged union LemmaScript synthesized (`_synthesizedNames`) is replaced by the
+ * declared one of the same structure (field names and types, variants, recursively; `readonly` and field order
+ * aside), in every type the module mentions. A synthesized type with no declared twin stays as it is
+ * (`fixtures/structural`).
+ */
+function unifyStructuralTypes(module: Omit<RawModule, "file">): void {
+  const decls = new Map(module.typeDecls.filter(d => !d.typeParams?.length && (d.kind === "record" || d.kind === "discriminated-union")).map(d => [d.name, d]));
+  const unions = new Map(module.typeDecls.filter(d => d.kind === "string-union").map(d => [d.name, d.sameAs ?? d.name]));
+  const byName = (a: { name: string }, b: { name: string }) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
+  const shapes = new Map<string, string>();
+  const shapeOf = (name: string, open: Set<string>): string => {
+    const known = shapes.get(name);
+    if (known !== undefined) return known;
+    if (open.has(name)) return `@${name}`;
+    open.add(name);
+    const d = decls.get(name)!;
+    const fields = (fs: { name: string; tsType: string }[]) => [...fs].sort(byName).map(f => `${f.name}:${f.tsType.replace(/\breadonly\s+/g, "")
+      .replace(/^(?:Readonly)?Array<(.+)>$/, "$1[]").replace(/\b[A-Za-z_]\w*\b/g, id => decls.has(id) ? shapeOf(id, open) : unions.get(id) ?? id)}`).join(";");
+    const shape = d.kind === "record" ? `{${fields(d.fields!)}}`
+      : `[${d.discriminant}|${[...d.variants!].sort(byName).map(v => `${v.name}{${fields(v.fields)}}`).join("|")}]`;
+    open.delete(name);
+    shapes.set(name, shape);
+    return shape;
+  };
+  const declared = new Map<string, string>();
+  for (const name of decls.keys()) if (!_synthesizedNames.has(name) && !declared.has(shapeOf(name, new Set()))) declared.set(shapeOf(name, new Set()), name);
+  const renames = new Map<string, string>();
+  for (const name of decls.keys()) {
+    const twin = _synthesizedNames.has(name) ? declared.get(shapeOf(name, new Set())) : undefined;
+    if (twin !== undefined) renames.set(name, twin);
+  }
+  if (renames.size === 0) return;
+  const rename = (text: string) => text.replace(/\b[A-Za-z_]\w*\b/g, id => renames.get(id) ?? id);
+  const TYPE_KEYS = new Set(["tsType", "returnTsType", "varType", "returnType", "type", "aliasOf", "sameAs"]);
+  const seen = new Set<object>();
+  const walk = (value: unknown): void => {
+    if (value === null || typeof value !== "object" || seen.has(value)) return;
+    seen.add(value);
+    if (Array.isArray(value)) { value.forEach(walk); return; }
+    const record = value as Record<string, unknown>;
+    for (const [key, field] of Object.entries(record)) {
+      if (TYPE_KEYS.has(key) && typeof field === "string") record[key] = rename(field);
+      else walk(field);
+    }
+  };
+  module.typeDecls.splice(0, module.typeDecls.length, ...module.typeDecls.filter(d => !renames.has(d.name)));
+  walk([module.typeDecls, module.externs, module.constants, module.functions, module.classes]);
+  for (const [type, name] of _anonNames) { const to = renames.get(name); if (to !== undefined) _anonNames.set(type, to); }
+}
+
+/** A datatype name made of `parts`: each one's identifier characters, capitalized after the first. */
+function typeName(...parts: string[]): string {
+  return parts.map((p, i) => {
+    const word = p.replace(/[^A-Za-z0-9_]+/g, "");
+    return i === 0 ? word : word.charAt(0).toUpperCase() + word.slice(1);
+  }).join("");
+}
+
+/**
+ * Anonymous object and tagged-union types the checker resolved, keyed by its interned type, mapped to the datatype
+ * that models them. An Effect Schema's value type (`typeof Model.Type`) is such a type: a mapped type with no name of
+ * its own, so without this map its fields, array elements and a function's return of it could only be spelled
+ * `__type`. `typeToString` reads the map, so every place the same type is reached names the same datatype. Reset per
+ * module in `extractModule`.
+ */
+let _anonNames: Map<ts.Type, string> = new Map();
+/** The synthesized datatypes behind `_anonNames`, so a structurally equal type reuses one (`adoptAnonymous`). */
+let _anonDecls: TypeDeclInfo[] = [];
+/** String methods given a regular-expression literal, by method and pattern, and the opaque extern each is. Reset per
+ *  module. */
+let _regexMethodNames: Map<string, string> = new Map();
+/** Pure, locale-independent `String.prototype` methods LemmaScript has no model of, read as opaque externs. Methods it
+ *  models or refuses by name (`indexOf`, `lastIndexOf`, `charCodeAt`, `replace`…) keep that treatment. */
+const OPAQUE_STRING_METHODS = new Set(["toWellFormed", "padStart", "padEnd"]);
+/** Names LemmaScript made up for anonymous types (`adoptAnonymous`, an anonymous return's `<Fn>Result`), as opposed to
+ *  names a declaration gives. Only these may be replaced by a declared type of the same structure
+ *  (`unifyStructuralTypes`). Reset per module in `extractModule`. */
+let _synthesizedNames: Set<string> = new Set();
+
+/** An object type with properties and no name: an inline `{ … }`, or a mapped type such as an Effect Schema's value type. */
+function isAnonymousObject(type: Type): boolean {
+  if (!type.isObject() || type.isArray() || type.isTuple() || type.getCallSignatures().length > 0) return false;
+  const name = type.getSymbol()?.getName();
+  return (name === undefined || name.startsWith("__")) && type.getProperties().length > 0;
+}
+
+/** An anonymous object type with only a string index signature, `{ readonly [k: string]: V }`: a `Record<string, V>`. */
+function indexValueType(type: Type): Type | undefined {
+  if (!type.isObject() || type.isArray() || type.getProperties().length > 0 || type.getCallSignatures().length > 0) return undefined;
+  const name = type.getSymbol()?.getName();
+  if (name !== undefined && !name.startsWith("__")) return undefined;
+  return type.getStringIndexType();
+}
+
+/** The primitive under a brand (`string & Brand<"Id">`, an Effect Schema `brand`): one primitive and only object tags. */
+function brandedBase(type: Type): Type | undefined {
+  if (!type.isIntersection()) return undefined;
+  const parts = type.getIntersectionTypes();
+  const values = parts.filter(p => !p.isObject());
+  if (values.length !== 1 || !(values[0].isString() || values[0].isNumber() || values[0].isBoolean() || values[0].isBigInt())) return undefined;
+  return values[0];
+}
+
+/** A unique datatype name from `hint`, clear of this module's declarations and earlier synthesized ones. */
+function freshTypeName(hint: string): string {
+  const taken = (n: string) => _reservedTypeNames.has(n) || _anonDecls.some(d => d.name === n) || (_synthArrayUnions ?? []).some(d => d.name === n);
+  let name = hint;
+  for (let i = 2; taken(name); i++) name = `${hint}${i}`;
+  return name;
+}
+
+/** The type names a module declares, which a synthesized datatype must not take. Set per module in `extractModule`. */
+let _reservedTypeNames: Set<string> = new Set();
+
+/**
+ * `type` as a field type string, where each anonymous object type, array of one, optional one or tagged union of
+ * them becomes a named datatype (`hint`, `hint` + `Item` for an array element, `hint` + `Value` for a record value)
+ * pushed to `extraDecls`. The checker's resolved structure is the source, never the declaration's text.
+ */
+function namedTypeString(type: Type, hint: string, loc: Node, extraDecls: TypeDeclInfo[]): string {
+  const printed = typeToString(type);
+  if (!/\b__(?:type|object)\b/.test(printed)) return printed;
+  if (type.isUnion()) {
+    const members = type.getUnionTypes();
+    const rest = members.filter(m => !m.isUndefined() && !m.isNull());
+    const optional = rest.length < members.length ? " | undefined" : "";
+    if (rest.length === 1) return `${namedTypeString(rest[0], hint, loc, extraDecls)}${optional}`;
+    const whole = type.getNonNullableType();
+    const tagged = rest.every(isAnonymousObject) ? taggedUnionName(whole, rest, hint, loc, extraDecls) : undefined;
+    return `${tagged ?? opaqueName(whole, hint, extraDecls)}${optional}`;
+  }
+  if (type.isArray()) {
+    const elem = namedTypeString(type.getArrayElementTypeOrThrow(), `${hint}Item`, loc, extraDecls);
+    return elem.includes(" | ") ? `(${elem})[]` : `${elem}[]`;
+  }
+  const value = indexValueType(type);
+  if (value) return `Record<string, ${namedTypeString(value, `${hint}Value`, loc, extraDecls)}>`;
+  if (!isAnonymousObject(type)) return printed;
+  const name = freshTypeName(hint);
+  return adoptAnonymous({ name, kind: "record", fields: fieldsOf(name, type, loc, extraDecls) }, type, extraDecls);
+}
+
+/** A local's or parameter's type text. An anonymous object type (an inline `{ … }` parameter, a destructured value,
+ *  a rest binding) becomes a datatype named from `hint`, as a field's does (`namedTypeString`). A temporary's name
+ *  (`_destr0`) is no type name: Dafny identifiers cannot start with `_` and the type filter keeps capitalized names,
+ *  so the leading underscores go and the first letter is capitalized. */
+function localTypeText(type: Type, hint: string, loc: Node): string {
+  const printed = typeToString(type);
+  if (_synthArrayUnions === null) return printed;
+  const bare = hint.replace(/^_+/, "") || "Anonymous";
+  const name = typeName(bare.charAt(0).toUpperCase() + bare.slice(1));
+  if (/\b__(?:type|object)\b/.test(printed)) return namedTypeString(type, name, loc, _synthArrayUnions);
+  // A rest binding's type (`const { a, ...rest } = x`) carries the binding's own name as its symbol, which is not a
+  // type: anonymous unless an interface, alias or class declares it.
+  // An instance of a computed record alias (`WithCommands<R>`, an intersection over an indexed access) is a record
+  // of its instantiated fields, named after the alias.
+  const alias = type.getAliasSymbol();
+  const computed = alias !== undefined && alias.getDeclarations().some(computedRecordAliasDeclaration);
+  const objectLike = type.isObject() || (computed && type.isIntersection() && type.getIntersectionTypes().every(t => t.isObject()));
+  if (!objectLike || type.isArray() || type.isTuple() || type.getCallSignatures().length > 0 || type.getProperties().length === 0) return printed;
+  const declared = (type.getSymbol()?.getDeclarations() ?? []).some(d => Node.isInterfaceDeclaration(d) || Node.isTypeAliasDeclaration(d) || Node.isClassDeclaration(d));
+  if (!computed && (declared || alias !== undefined)) return printed;
+  const known = _anonNames.get(type.compilerType);
+  if (known) return known;
+  const fresh = freshTypeName(computed ? alias!.getName() : name);
+  return adoptAnonymous({ name: fresh, kind: "record", fields: fieldsOf(fresh, type, loc, _synthArrayUnions) }, type, _synthArrayUnions);
+}
+
+/** The written type of a destructured parameter or variable (`model: Model`), read as a parameter's type is. The
+ *  checker's type of a schema alias (`type Model = typeof Model.Type`) is anonymous, so naming it from the binding
+ *  (`Destr0`) adopted the model's type under that name, and `Model` itself, which an imported contract names, lost its
+ *  fields. Only a plain reference qualifies; a computed or generic one goes through `localTypeText`. */
+function writtenBindingType(initializer: Node): string | undefined {
+  if (!Node.isIdentifier(initializer)) return undefined;
+  const declaration = initializer.getSymbol()?.getValueDeclaration();
+  if (!declaration || !(Node.isParameterDeclaration(declaration) || Node.isVariableDeclaration(declaration))) return undefined;
+  const written = declaration.getTypeNode();
+  if (!written || !Node.isTypeReference(written) || written.getTypeArguments().length > 0 || computedTypeNode(written)) return undefined;
+  return written.getText();
+}
+
+/** A written type the checker computes rather than names: an indexed access (`Model["edit"]`), a `typeof`, or the
+ *  standard library's `NonNullable<T>`. Its text is no backend type; the checker's resolved type is. */
+function computedTypeNode(tn: Node): boolean {
+  return [tn, ...tn.getDescendants()].some(n => Node.isIndexedAccessTypeNode(n) || Node.isTypeQuery(n)
+    || (Node.isTypeReference(n) && (n.getTypeName().getText() === "NonNullable"
+      || (n.getTypeName().getSymbol()?.getDeclarations() ?? []).some(computedRecordAliasDeclaration))));
+}
+
+/** A generic alias whose fields need an indexed type evaluated at an actual instantiation (`type WithCommands<R> =
+ *  R & { readonly commands: NonNullable<R["commands"]> }`). It has no generic backend record: each instance is one. */
+function computedRecordAliasDeclaration(declaration: Node): boolean {
+  if (!Node.isTypeAliasDeclaration(declaration) || declaration.getTypeParameters().length === 0) return false;
+  const node = declaration.getTypeNode();
+  return node !== undefined && Node.isIntersectionTypeNode(node) && node.getDescendantsOfKind(SyntaxKind.IndexedAccessType).length > 0;
+}
+
+/** A tagged union of anonymous object types (an Effect Schema `Union` of `TaggedStruct`s) as a discriminated-union
+ *  datatype named from `hint`; undefined when the members share no literal discriminant. */
+function taggedUnionName(type: Type, members: Type[], hint: string, loc: Node, extraDecls: TypeDeclInfo[]): string | undefined {
+  const discriminant = findDiscriminant(members);
+  if (!discriminant) return undefined;
+  const name = freshTypeName(hint);
+  const variants: VariantInfo[] = members.map(m => {
+    const tag = String(m.getProperty(discriminant)!.getTypeAtLocation(loc).getLiteralValue());
+    return { name: tag, fields: fieldsOf(typeName(name, tag), m, loc, extraDecls, discriminant) };
+  });
+  return adoptAnonymous({ name, kind: "discriminated-union", discriminant, variants }, type, extraDecls);
+}
+
+/** A union with no literal discriminant as its own opaque type (see `_synthOpaque`): passed through, never inspected. */
+function opaqueName(type: Type, hint: string, extraDecls: TypeDeclInfo[]): string {
+  const decl: TypeDeclInfo = { name: freshTypeName(hint), kind: "opaque" };
+  _anonDecls.push(decl);
+  extraDecls.push(decl);
+  _anonNames.set(type.compilerType, decl.name);
+  return decl.name;
+}
+
+/** A datatype's structure without its name: equal shapes are one TypeScript type. */
+function anonShape(d: TypeDeclInfo): string {
+  return JSON.stringify([d.kind, d.discriminant, d.fields, d.variants]);
+}
+
+/** Keep a synthesized datatype, or reuse an earlier one of the same shape: TypeScript types are structural, so two
+ *  copies of one schema (each inlined into an emitted declaration) are one type and one datatype. */
+function adoptAnonymous(decl: TypeDeclInfo, type: Type, extraDecls: TypeDeclInfo[]): string {
+  const kept = _anonDecls.find(d => anonShape(d) === anonShape(decl)) ?? decl;
+  if (kept === decl) { _anonDecls.push(decl); extraDecls.push(decl); _synthesizedNames.add(decl.name); }
+  _anonNames.set(type.compilerType, kept.name);
+  return kept.name;
 }
 
 function findDiscriminant(members: Type[]): string | null {
@@ -1058,17 +1743,106 @@ function findDiscriminant(members: Type[]): string | null {
  *  syntactic node text preserves the alias spelling (`TExpr | null`). Only
  *  plain reference text is used: inline object literals (containing `{`)
  *  keep the `__type` marker so record synthesis can handle them. */
-function declaredTypeTextIfBetter(propDecl: Node | undefined, tsType: string): string {
-  if (!tsType.includes("__type") || !propDecl) return tsType;
+function declaredTypeTextIfBetter(propDecl: Node | undefined, tsType: string, propType: Type): string {
+  if (!propDecl) return tsType;
   const tn = (propDecl as { getTypeNode?: () => Node | undefined }).getTypeNode?.();
   if (!tn) return tsType;
+  // The declaration must state this property's own type. A mapped type's property (an Effect Schema's value type)
+  // is declared by the schema field it maps, `Schema.optionalKey<Schema.String>`, which is not the value's type.
+  if (tn.getType().getNonNullableType().compilerType !== propType.getNonNullableType().compilerType) return tsType;
   const text = tn.getText();
+  // The checker erases `type real = number` to `number`, which would model the field as an integer.
+  if (text === "real" && /^(?:undefined \| )?number(?: \| undefined)?$/.test(tsType)) return text;
+  if (!tsType.includes("__type")) return tsType;
   if (text.includes("__type") || text.includes("{")) return tsType;
+  return text;
+}
+
+/** The one opaque type that stands for every object type a host library declares (a package's own typings, not
+ *  TypeScript's standard library): Foldkit's `Command<…>`, Effect's `Effect<…>`, the record a command definition
+ *  returns. LemmaScript models none of their structure, so they share one abstract carrier: a value of it can only be
+ *  passed along and compared (fixtures/host-extern).
+ *
+ * @since 0.1.0
+ * @category constants
+ */
+export const HOST_TYPE = "Host";
+
+function inHostLibrary(node: Node): boolean {
+  const file = node.getSourceFile();
+  return file.isInNodeModules() && !file.getFilePath().includes("/node_modules/typescript/lib/");
+}
+
+/** A host library's alias of a plain object type (Foldkit's `Update.Return<Model, Message> = Readonly<{ model: Model;
+ *  commands: … }>`) is data with the program's types in it: a record, not the opaque `Host`. */
+function structuralHostAliasDeclaration(declaration: Node): boolean {
+  if (!Node.isTypeAliasDeclaration(declaration) || !inHostLibrary(declaration)) return false;
+  let node = declaration.getTypeNode();
+  if (node && Node.isTypeReference(node) && node.getTypeName().getText() === "Readonly" && node.getTypeArguments().length === 1) node = node.getTypeArguments()[0];
+  return node !== undefined && Node.isTypeLiteral(node);
+}
+
+/** `Readonly<T>` from the standard library changes no value: read it as `T`. */
+function withoutReadonly(type: Type): Type {
+  const alias = type.getAliasSymbol();
+  const args = type.getAliasTypeArguments();
+  if (alias?.getName() === "Readonly" && args.length === 1 && alias.getDeclarations().every(d => d.getSourceFile().getFilePath().includes("/node_modules/typescript/lib/"))) {
+    return withoutReadonly(args[0]!);
+  }
+  return type;
+}
+
+/** Whether a host library itself declares `type`: a named type (`Effect`, the alias `Command`) or a type literal
+ *  written in its typings. A type a host library only computes, such as the mapped type Effect Schema derives a
+ *  record from (`typeof Model.Type`), has the program's structure and is read like any other record. */
+function hostDeclared(type: Type): boolean {
+  if (!type.isObject() || type.isArray() || type.isTuple()) return false;
+  const aliasDeclaration = type.getAliasSymbol()?.getDeclarations()[0];
+  if (aliasDeclaration !== undefined && structuralHostAliasDeclaration(aliasDeclaration)) return false;
+  const named = (symbol: import("ts-morph").Symbol | undefined): boolean => {
+    if (!symbol || symbol.getName().startsWith("__")) return false;
+    const declarations = symbol.getDeclarations();
+    return declarations.length > 0 && declarations.every(inHostLibrary);
+  };
+  if (named(type.getAliasSymbol())) return true;
+  const symbol = type.getSymbol();
+  if (named(symbol)) return true;
+  const declarations = symbol?.getDeclarations() ?? [];
+  return symbol?.getName() === "__type" && declarations.length > 0 && declarations.every(d => Node.isTypeLiteral(d) && inHostLibrary(d));
+}
+
+/** A written type's text with each type a host library declares (`Hostlib.Command<…>`) written `Host`, a host
+ *  library's structural alias (`Update.Return<…>`) as the record its instance is, and each type a namespace import
+ *  qualifies (`Decide.Screen`) as the declaration it names, the name the declaration is extracted under. */
+function typeNodeText(tn: Node): string {
+  const edits: { start: number; end: number; text: string }[] = [];
+  const visit = (n: Node): void => {
+    if (Node.isTypeReference(n)) {
+      const name = n.getTypeName();
+      const named = name.getSymbol();
+      const symbol = named?.isAlias() ? named.getAliasedSymbol() ?? named : named;
+      const declarations = symbol?.getDeclarations() ?? [];
+      if (declarations.length > 0 && declarations.every(inHostLibrary)) {
+        const text = declarations.some(structuralHostAliasDeclaration)
+          ? localTypeText(withoutReadonly(n.getType()), symbol!.getName(), n) : HOST_TYPE;
+        edits.push({ start: n.getStart(), end: n.getEnd(), text });
+        return;
+      }
+      if (Node.isQualifiedName(name)) edits.push({ start: name.getStart(), end: name.getRight().getStart(), text: "" });
+    }
+    n.forEachChild(visit);
+  };
+  visit(tn);
+  let text = tn.getText();
+  const base = tn.getStart();
+  for (const edit of edits.sort((a, b) => b.start - a.start)) text = text.slice(0, edit.start - base) + edit.text + text.slice(edit.end - base);
   return text;
 }
 
 function typeToString(type: Type): string {
   if (type.isUndefined()) return "undefined";
+  type = withoutReadonly(type);
+  if (hostDeclared(type)) return HOST_TYPE;
   if (type.isNumber() || type.isNumberLiteral()) return "number";
   if (type.isBigInt() || type.isBigIntLiteral()) return "bigint";
   if (type.isString() || type.isStringLiteral()) return "string";
@@ -1076,6 +1850,8 @@ function typeToString(type: Type): string {
   // literals back so the union dedupes to a single `boolean` rather than being
   // mistaken for an unmodelable multi-member union.
   if (type.isBoolean() || type.isBooleanLiteral()) return "boolean";
+  const anonymous = _anonNames.get(type.compilerType);
+  if (anonymous) return anonymous;
   // Named type alias (e.g. Priority = "low" | "medium" | "high") — use the alias name
   if (type.getAliasSymbol()) {
     const name = type.getAliasSymbol()!.getName();
@@ -1083,6 +1859,10 @@ function typeToString(type: Type): string {
     if (args.length > 0) return `${name}<${args.map(t => typeToString(t)).join(", ")}>`;
     return name;
   }
+  const branded = brandedBase(type);
+  if (branded) return typeToString(branded);
+  const indexValue = indexValueType(type);
+  if (indexValue) return `Record<string, ${typeToString(indexValue)}>`;
   if (type.isUnion()) {
     const unionTypes = type.getUnionTypes();
     // `T[] | U` synthesis: exactly two members, one array, the other not
@@ -1302,7 +2082,7 @@ function renameRawStmt(s: RawStmt, from: string, to: string): RawStmt {
       defaultBody: renameRawStmts(s.defaultBody, from, to) };
     case "ghostLet": return { ...s, init: sp(s.init) };
     case "ghostAssign": return { ...s, target: s.target === from ? to : s.target, value: sp(s.value) };
-    case "assert": return { ...s, expr: sp(s.expr) };
+    case "assert": return { ...s, expr: sp(s.expr), ...(s.witness !== undefined ? { witness: sp(s.witness) } : {}) };
     case "break": case "continue": case "throw": return s;
   }
   function e_forof(f: RawStmt & { kind: "forof" }): RawStmt {
@@ -1328,6 +2108,32 @@ function renameRawStmts(stmts: RawStmt[], from: string, to: string): RawStmt[] {
 
 // ── Statement extraction ─────────────────────────────────────
 
+/** An `//@ assert` body: `P`, or `forall(i, A ==> exists(k, B)) by exists(k, C)`, split at the first ` by exists(`
+ *  outside parentheses, brackets and string literals, so a name `by` elsewhere stays a name.
+ *
+ * @since 0.1.0
+ * @category utilities
+ */
+export function rawAssert(text: string, line: number): import("./rawir.js").RawAssert {
+  let depth = 0;
+  let quote: string | null = null;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (quote !== null) {
+      if (c === "\\") i++;
+      else if (c === quote) quote = null;
+      continue;
+    }
+    if (c === '"' || c === "'") quote = c;
+    else if (c === "(" || c === "[" || c === "{") depth++;
+    else if (c === ")" || c === "]" || c === "}") depth--;
+    else if (depth === 0 && /\s/.test(c) && /^by\s+exists\s*\(/.test(text.slice(i + 1))) {
+      return { kind: "assert", expr: text.slice(0, i).trim(), line, witness: text.slice(i + 3).trim() };
+    }
+  }
+  return { kind: "assert", expr: text.trim(), line };
+}
+
 /** Parse ghost and assert annotations from comment ranges. */
 function parseSpecComments(ranges: ReturnType<Node["getLeadingCommentRanges"]>, line: number): (RawGhostLet | RawGhostAssign | import("./rawir.js").RawAssert)[] {
   const result: (RawGhostLet | RawGhostAssign | import("./rawir.js").RawAssert)[] = [];
@@ -1337,7 +2143,7 @@ function parseSpecComments(ranges: ReturnType<Node["getLeadingCommentRanges"]>, 
     const content = text.slice(PREFIX.length);
     // assert expr
     if (content.startsWith("assert ")) {
-      result.push({ kind: "assert", expr: content.slice(7).trim(), line });
+      result.push(rawAssert(content.slice(7), line));
       continue;
     }
     // assume expr — trusted form of assert; emitted as `assume P;` in Dafny.
@@ -1454,7 +2260,7 @@ function extractStmts(stmts: Node[]): RawStmt[] {
               }
               const name = inner.getText();
               const isRest = !!el.getDotDotDotToken();
-              const elTs = _eraseGenerics(typeToString(el.getType()));
+              const elTs = localLetType(el.getType());
               const init: RawExpr = isRest
                 ? { kind: "call",
                     fn: { kind: "field", obj: initVar, field: "slice" },
@@ -1494,7 +2300,7 @@ function extractStmts(stmts: Node[]): RawStmt[] {
                 const localName = inner.getText();
                 const propNode = el.getPropertyNameNode();
                 const fieldName = propNode ? propNode.getText() : localName;
-                const elTs = _eraseGenerics(typeToString(el.getType()));
+                const elTs = localLetType(el.getType());
                 result.push({
                   kind: "let",
                   name: localName,
@@ -1506,6 +2312,47 @@ function extractStmts(stmts: Node[]): RawStmt[] {
               }
               continue;
             }
+          }
+        }
+        // Destructuring rest of a record: `const { a: x, ...rest } = obj`. Each named element is a field read. When
+        // every omitted field is optional, `rest` is `obj` with them absent, `{ ...obj, a: undefined }` of `obj`'s
+        // type, so a spread of `rest` carries exactly the fields it has; otherwise it is a record of the rest.
+        if (!isHavoc && Node.isObjectBindingPattern(nameNode)) {
+          const elements = nameNode.getElements();
+          const restEl = elements.find(el => el.getDotDotDotToken());
+          const named = elements.filter(el => !el.getDotDotDotToken());
+          const initializer = d.getInitializer();
+          if (restEl && initializer && named.every(el => { const pn = el.getPropertyNameNode(); return !pn || Node.isIdentifier(pn); })) {
+            const sourceType = initializer.getType();
+            const omitted = named.map(el => el.getPropertyNameNode()?.getText() ?? el.getName());
+            const required = omitted.filter(f => {
+              const prop = sourceType.getProperty(f);
+              return !prop || !(prop.hasFlags(ts.SymbolFlags.Optional) || (prop.getDeclarations()[0] as any)?.hasQuestionToken?.());
+            });
+            const tempName = freshName(`_destr${_destrCounter++}`);
+            const sourceTs = writtenBindingType(initializer) ?? localTypeText(sourceType, tempName, initializer);
+            result.push({ kind: "let", name: tempName, mutable: false, tsType: sourceTs, init: extractExpr(initializer), line });
+            const source: RawExpr = { kind: "var", name: tempName };
+            for (const el of named) {
+              const inner = el.getNameNode();
+              if (!Node.isIdentifier(inner)) throw new Error(`nested binding pattern in object destructuring not yet supported: ${el.getText()}`);
+              const field = el.getPropertyNameNode()?.getText() ?? inner.getText();
+              result.push({ kind: "let", name: inner.getText(), mutable: s.getDeclarationKind() === "let", tsType: localLetType(el.getType()), init: { kind: "field", obj: source, field }, line });
+            }
+            // Omitting a required field changes the type: `rest` is then a record of the remaining fields, each read
+            // from `obj`.
+            const restType = restEl.getType();
+            result.push(required.length === 0 ? {
+              kind: "let", name: restEl.getName(), mutable: s.getDeclarationKind() === "let", tsType: sourceTs,
+              init: { kind: "record", spread: source, fields: omitted.map(f => ({ name: f, value: { kind: "var", name: "undefined" } as RawExpr })) },
+              line,
+            } : {
+              kind: "let", name: restEl.getName(), mutable: s.getDeclarationKind() === "let",
+              tsType: localTypeText(restType, restEl.getName(), restEl),
+              init: { kind: "record", spread: null, fields: restType.getProperties().map(f => ({ name: f.getName(), value: { kind: "field", obj: source, field: f.getName() } as RawExpr })) },
+              line,
+            });
+            continue;
           }
         }
         // Destructuring rest: const { [k]: _, ...rest } = map → let rest = map.delete(k)
@@ -1582,7 +2429,12 @@ function extractStmts(stmts: Node[]): RawStmt[] {
         // case leave null so resolve infers from the initializer's IR type
         // (which sees the declare-type stubs).
         const annotatedText = d.getTypeNode()?.getText();
-        const inferred = annotatedText ? null : _eraseGenerics(typeToString(declType));
+        // An unannotated object literal has an anonymous type: a record named after the local (as destructuring does),
+        // or it lowers to a tuple that its field reads cannot resolve against.
+        const literal = d.getInitializer();
+        const anonymousLiteral = !annotatedText && !isHavoc && literal !== undefined && Node.isObjectLiteralExpression(literal)
+          && literal.getProperties().every(p => Node.isPropertyAssignment(p) || Node.isShorthandPropertyAssignment(p));
+        const inferred = annotatedText ? null : anonymousLiteral ? _eraseGenerics(localTypeText(declType, d.getName(), d)) : localLetType(declType);
         const tsType: string | null = havocType
           ?? (annotatedText ? _eraseGenerics(annotatedText) : (inferred === "any" ? null : inferred));
         result.push({
@@ -1839,6 +2691,8 @@ function extractStmts(stmts: Node[]): RawStmt[] {
 
     if (Node.isReturnStatement(s)) {
       const expr = s.getExpression();
+      const tagged = expr ? taggedMatchStatement(expr, line) : null;
+      if (tagged) { result.push(tagged); continue; }
       // Bare `return;` in a `T | undefined` function → emit `return None;`
       // ("undefined" is mapped to None by dafny-emit). For void-returning
       // functions this would emit the wrong shape, but lsc has no current
@@ -1905,7 +2759,7 @@ function extractStmts(stmts: Node[]): RawStmt[] {
       const content = text.slice(PREFIX.length);
       // assert expr
       if (content.startsWith("assert ")) {
-        result.push({ kind: "assert", expr: content.slice(7).trim(), line });
+        result.push(rawAssert(content.slice(7), line));
         continue;
       }
       // assume expr — trusted form of assert; emitted as `assume P;` in Dafny.
@@ -2027,15 +2881,24 @@ function extractFunctionInner(fn: FunctionDeclaration, parentAnnotations?: Annot
       // (e.g., `eof = false` infers `boolean` from the default value).
       const tn = p.getTypeNode();
       let tsType: string;
-      if (tn && Node.isUnionTypeNode(tn)) {
+      let literalValues: string[] | undefined;
+      if (tn && !Node.isTypeLiteral(tn) && computedTypeNode(tn) && (literalValues = literalUnionValues(p.getType()))) {
+        // A computed type that resolves to a string-literal union (`size: Model["size"]`, `NonNullable<Model["pane"]>`)
+        // is that union: `string` until `unifyLiteralUnions` names it, as a record field of the same members is.
+        tsType = p.getType().getUnionTypes().some(m => m.isUndefined() || m.isNull()) ? "string | undefined" : "string";
+      } else if (tn && Node.isUnionTypeNode(tn)) {
         tsType = _eraseGenerics(_tsTypeFromUnionNode(tn));
+      } else if (tn && (Node.isTypeLiteral(tn) || computedTypeNode(tn))) {
+        // An inline record type (`model: { readonly k: number }`) has no name for a datatype: synthesize one. A computed
+        // type (`edit: NonNullable<Model["edit"]>`) is the type it resolves to, the record the field holds.
+        tsType = localTypeText(p.getType(), typeName(fn.getName() ?? "anonymous", p.getName()), p);
       } else if (tn) {
-        tsType = _eraseGenerics(tn.getText());
+        tsType = _eraseGenerics(typeNodeText(tn));
       } else {
         tsType = _eraseGenerics(typeToString(p.getType()));
       }
-      if (p.hasQuestionToken()) tsType = `${tsType} | undefined`;
-      return [{ name: p.getName(), tsType }];
+      if (p.hasQuestionToken() && !tsType.endsWith(" | undefined")) tsType = `${tsType} | undefined`;
+      return [{ name: p.getName(), tsType, ...(literalValues ? { literalValues } : {}) }];
     }),
     returnType: (() => {
       // `async` with no `await`: the `Promise<T>` wrapper is just the calling
@@ -2060,7 +2923,8 @@ function extractFunctionInner(fn: FunctionDeclaration, parentAnnotations?: Annot
       // and the type mapper reads the subject name as an opaque type.
       if (node && node.getKind() === SyntaxKind.TypePredicate) return "boolean";
       if (node && Node.isUnionTypeNode(node)) return _eraseGenerics(_tsTypeFromUnionNode(node));
-      if (node) return _eraseGenerics(node.getText());
+      if (node && computedTypeNode(node)) return _eraseGenerics(localTypeText(fn.getReturnType(), typeName(fn.getName() ?? "anonymous", "result"), node));
+      if (node) return _eraseGenerics(typeNodeText(node));
       const inferred = fn.getReturnType();
       if (inferred.isAny()) return "unknown";
       return _eraseGenerics(typeToString(inferred));
@@ -2070,6 +2934,8 @@ function extractFunctionInner(fn: FunctionDeclaration, parentAnnotations?: Annot
     contract: annots.filter(a => a.kind === "contract").map(a => a.expr),
     decreases: annots.find(a => a.kind === "decreases")?.expr ?? null,
     pure: hasPureAnnotation(fn, body && Node.isBlock(body) ? body.getStatements() as Node[] : undefined),
+    opaque: hasBareFunctionAnnotation(fn, "opaque", body && Node.isBlock(body) ? body.getStatements() as Node[] : undefined),
+    reveals: annots.filter(a => a.kind === "reveal").map(a => a.expr),
     autohavoc: false,  // set in extractModule (file-level directive or per-function)
     typeAnnotations,
     body: extractedBody,
@@ -2079,6 +2945,12 @@ function extractFunctionInner(fn: FunctionDeclaration, parentAnnotations?: Annot
 
 // ── Module extraction ────────────────────────────────────────
 
+/**
+ * Extract source declarations and annotations into raw IR.
+ *
+ * @since 0.1.0
+ * @category utilities
+ */
 export function extractModule(sourceFile: SourceFile, options: LscOptions = DEFAULT_OPTIONS,
   validateDependency: (source: SourceFile) => void = () => {}): RawModule {
   _extractOptions = options;
@@ -2093,7 +2965,37 @@ export function extractModule(sourceFile: SourceFile, options: LscOptions = DEFA
   // `extractExpr` during call extraction (only symbols *actually used* end up
   // here), deduped by qualified name.
   _externs.clear();
+  _externContractConsts.clear();
   _externSigTypes.length = 0;
+  // Per-module synthesis state, reset before anything synthesizes: a contract's externs below already do
+  // (`ScreenOfArgs`), and the structural merge must see those names (fixtures/update-shapes).
+  _anonNames = new Map();
+  _anonDecls = [];
+  _synthesizedNames = new Set();
+  _regexMethodNames = new Map();
+  _reservedTypeNames = new Set(sourceFile.getStatements().flatMap(st =>
+    Node.isTypeAliasDeclaration(st) || Node.isInterfaceDeclaration(st) || Node.isClassDeclaration(st) || Node.isEnumDeclaration(st) ? [st.getName() ?? ""] : []));
+  // Activate the synthesized-type accumulator (see below) before the first extern is read: a contract may call an
+  // extern whose argument record (`PingArgs`) is synthesized into `typeDecls`.
+  _synthArrayUnions = typeDecls;
+
+  // A contract may call an imported function that no body calls (a mutant, or a
+  // clause stated in terms of the import). Body extraction would never declare
+  // it, so register every named import a module contract line calls.
+  const contractText = sourceFile.getFullText().split("\n")
+    .filter(line => /^[ \t]*\/\/@[ \t]+(?:requires|ensures|invariant|assert|decreases)\b/.test(line))
+    .join("\n");
+  if (contractText !== "") {
+    for (const imp of sourceFile.getImportDeclarations()) {
+      if (imp.isTypeOnly()) continue;
+      for (const named of imp.getNamedImports()) {
+        if (named.isTypeOnly()) continue;
+        const local = named.getAliasNode() ?? named.getNameNode();
+        if (!Node.isIdentifier(local)) continue;
+        if (new RegExp(String.raw`\b${local.getText()}\s*\(`).test(contractText)) registerExternIfCrossFile(local, sourceFile);
+      }
+    }
+  }
 
   // Match a `//@ <kw>` directive only as the first non-whitespace on a line,
   // so prose mentioning an annotation does not activate it.
@@ -2217,7 +3119,8 @@ export function extractModule(sourceFile: SourceFile, options: LscOptions = DEFA
           // extracted via the function path if marked `//@ verify`.
           const declTsType = typeToString(decl.getType());
           const isAnonObject = declTsType.startsWith("__");
-          if (init && !isHugeString && !isAnonObject && !Node.isArrowFunction(init)) {
+          // A regular-expression constant is read where it is tested (regexLiteralOf), never as a value.
+          if (init && !isHugeString && !isAnonObject && !Node.isArrowFunction(init) && !Node.isRegularExpressionLiteral(init)) {
             try {
               constants.push({
                 name: decl.getName(),
@@ -2235,6 +3138,8 @@ export function extractModule(sourceFile: SourceFile, options: LscOptions = DEFA
       }
     }
   }
+
+  constants.unshift(...importedConstants(sourceFile, new Set(constants.map(c => c.name))));
 
   // Collect all function-like declarations: function declarations + const arrow functions
   const allFns: { name: string; node: FunctionDeclaration; parentStmt?: Node }[] = [];
@@ -2403,14 +3308,18 @@ export function extractModule(sourceFile: SourceFile, options: LscOptions = DEFA
   function resolveTypeNodeRefs(tn: Node | undefined) {
     if (!tn) return;
     if (Node.isTypeReference(tn)) {
-      const sym = tn.getTypeName().getSymbol();
+      // An imported name's symbol is the import; its declarations are the aliased symbol's.
+      const named = tn.getTypeName().getSymbol();
+      const sym = named?.isAlias() ? named.getAliasedSymbol() ?? named : named;
       if (sym) {
         for (const d of sym.getDeclarations()) {
-          // Skip ambient/built-in declarations: `.d.ts` files (lib.dom.d.ts,
+          // Skip ambient/built-in declarations: library `.d.ts` files (lib.dom.d.ts,
           // node_modules typings) describe runtime/host types, not user code
           // — backends map these directly (`Map<K,V>` → `map<K,V>`) without
-          // needing the interface dump.
-          if (d.getSourceFile().getFilePath().endsWith(".d.ts")) continue;
+          // needing the interface dump. A project's own declaration file, such
+          // as a module's emitted declaration read through `import type`, is
+          // user code and is read.
+          if (d.getSourceFile().isDeclarationFile() && d.getSourceFile().isInNodeModules()) continue;
           let added: TypeDeclInfo | null = null;
           if (Node.isTypeAliasDeclaration(d) && !knownTypeNames.has(d.getName())) {
             const extra: TypeDeclInfo[] = [];
@@ -2492,6 +3401,9 @@ export function extractModule(sourceFile: SourceFile, options: LscOptions = DEFA
   // In brownfield mode, filter consts to only those referenced by verified functions.
   if (hasVerifyDirective) {
     const referencedNames = new Set<string>();
+    // Names read as values (body and contract identifiers), which alone keep a constant: a parameter typed `Model`
+    // must not keep `const Model = Schema.Struct(…)`, a schema the proof never evaluates.
+    const valueNames = new Set<string>();
     function collectNames(stmts: RawStmt[]) {
       for (const s of stmts) {
         if (s.kind === "let") { if (s.tsType) referencedNames.add(s.tsType); collectNamesExpr(s.init); }
@@ -2500,11 +3412,13 @@ export function extractModule(sourceFile: SourceFile, options: LscOptions = DEFA
         if (s.kind === "if") { collectNamesExpr(s.cond); collectNames(s.then); collectNames(s.else); }
         if (s.kind === "while") { collectNamesExpr(s.cond); collectNames(s.body); }
         if (s.kind === "forof") { collectNamesExpr(s.iterable); collectNames(s.body); }
+        // A constant read only in a `case` is kept (fixtures/structural, `chosen`).
+        if (s.kind === "switch") { collectNamesExpr(s.expr); for (const c of s.cases) collectNames(c.body); collectNames(s.defaultBody); }
         if (s.kind === "expr") { collectNamesExpr(s.expr); }
       }
     }
     function collectNamesExpr(e: RawExpr) {
-      if (e.kind === "var") referencedNames.add(e.name);
+      if (e.kind === "var") { referencedNames.add(e.name); valueNames.add(e.name); }
       if (e.kind === "binop") { collectNamesExpr(e.left); collectNamesExpr(e.right); }
       if (e.kind === "unop") { collectNamesExpr(e.expr); }
       if (e.kind === "call") { collectNamesExpr(e.fn); e.args.forEach(collectNamesExpr); }
@@ -2532,6 +3446,7 @@ export function extractModule(sourceFile: SourceFile, options: LscOptions = DEFA
       for (const spec of [...fn.requires, ...fn.ensures]) {
         for (const m of spec.matchAll(/\b([a-zA-Z_]\w*)\b/g)) {
           referencedNames.add(m[1]);
+          valueNames.add(m[1]);
         }
       }
     }
@@ -2549,13 +3464,13 @@ export function extractModule(sourceFile: SourceFile, options: LscOptions = DEFA
     for (let grew = true; grew; ) {
       grew = false;
       for (const c of constants) {
-        if (!referencedNames.has(c.name)) continue;
-        const before = referencedNames.size;
-        collectNamesExpr(c.value);
-        if (referencedNames.size !== before) grew = true;
+        if (!valueNames.has(c.name)) continue;
+        const before = valueNames.size;
+        if (c.value !== null) collectNamesExpr(c.value);
+        if (valueNames.size !== before) grew = true;
       }
     }
-    constants.splice(0, constants.length, ...constants.filter(c => referencedNames.has(c.name)));
+    constants.splice(0, constants.length, ...constants.filter(c => valueNames.has(c.name)));
     // Filter types to only those referenced by verified functions (transitive)
     const neededTypes = new Set<string>();
     function markType(name: string) {
@@ -2574,11 +3489,22 @@ export function extractModule(sourceFile: SourceFile, options: LscOptions = DEFA
     // WRAPPERS (`Out[]`/`Msg | undefined` → `Out`/`Msg`), so a function returning
     // a local `Out[]` keeps `Out`. Wrappers only — never dig into generic args
     // (`Omit<FilePathOptions, …>` must not pull in the inner type).
+    // `ReadonlyArray<Out>`, `Array<Out>` and `readonly Out[]` are the same array wrapper.
     for (const name of sigTypes) {
-      const base = name.replace(/\s*\|\s*(undefined|null)\s*$/, "").replace(/(\[\])+$/, "").trim();
-      if (base !== name && /^[A-Za-z_]\w*$/.test(base)) markType(base);
+      let base = name.replace(/\s*\|\s*(undefined|null)\s*$/, "").trim();
+      for (let prior = ""; prior !== base; ) {
+        prior = base;
+        base = base.replace(/^readonly\s+/, "").replace(/(\[\])+$/, "").replace(/^(?:Readonly)?Array<(.+)>$/, "$1").trim();
+      }
+      // Keep a local generic result declaration itself, without pulling in
+      // any of its type arguments (Omit<X,...> still does not mark X).
+      const outer = base.replace(/<.*>$/, "").trim();
+      if (/^[A-Za-z_]\w*$/.test(outer)) markType(outer);
     }
     typeDecls.splice(0, typeDecls.length, ...typeDecls.filter(d => neededTypes.has(d.name) || declaredNames.has(d.name)));
+    // A dropped declaration no longer names its type: a later reach of that type synthesizes it again.
+    _anonDecls = _anonDecls.filter(d => typeDecls.includes(d));
+    for (const [type, name] of _anonNames) if (!typeDecls.some(d => d.name === name)) _anonNames.delete(type);
   }
 
   // Resolve imported types: extract types referenced in function signatures but not in this file
@@ -2586,6 +3512,8 @@ export function extractModule(sourceFile: SourceFile, options: LscOptions = DEFA
   const builtins = new Set(["Map", "Set", "Array", "String", "Number", "Boolean", "Promise", "Date", "RegExp", "Error"]);
   const visitedTypes = new Set<unknown>();
   function resolveType(t: Type, locationNode: Node) {
+    // A host library's own type is the one opaque `Host`: nothing inside it is declared.
+    if (hostDeclared(withoutReadonly(t))) return;
     // Resolve type aliases (e.g. string unions imported from other files).
     // BEFORE the visited guard: the same interned compilerType can arrive both
     // with and without its alias symbol (getTypeAtLocation drops it), and an
@@ -2626,7 +3554,11 @@ export function extractModule(sourceFile: SourceFile, options: LscOptions = DEFA
     const name = sym?.getName();
     if (name && !name.startsWith("__") && !knownTypes.has(name) && !builtins.has(name) && (t.isObject() || t.isIntersection())) {
       const extra: TypeDeclInfo[] = [];
-      const info = extractRecord(name, t, locationNode, undefined, extra);
+      // A generic interface is declared once over its own parameters, not over this use's type arguments.
+      const declared = sym?.getDeclarations()[0];
+      const info = declared && Node.isInterfaceDeclaration(declared) && declared.getTypeParameters().length > 0
+        ? extractInterface(declared, extra)
+        : extractRecord(name, t, locationNode, undefined, extra);
       if (info) {
         typeDecls.push(...extra); typeDecls.push(info); knownTypes.add(name);
         // Recursively resolve types referenced in this type's fields
@@ -2666,6 +3598,11 @@ export function extractModule(sourceFile: SourceFile, options: LscOptions = DEFA
     const retType = f.node.getReturnType();
     // Prefer alias symbol (named type aliases) over underlying object symbol (__type)
     const aliasSym = retType.getAliasSymbol();
+    // An instance of a computed record alias is its own record (`localTypeText`), never the generic alias.
+    if (aliasSym && aliasSym.getDeclarations().some(computedRecordAliasDeclaration)) {
+      fn.returnType = localTypeText(retType, aliasSym.getName(), f.node);
+      continue;
+    }
     if (aliasSym && !aliasSym.getName().startsWith("__")) {
       const aliasName = aliasSym.getName();
       // If the alias name is already locally declared (e.g. via `//@ declare-type
@@ -2726,7 +3663,7 @@ export function extractModule(sourceFile: SourceFile, options: LscOptions = DEFA
       if (!knownTypes.has(synName)) {
         const extra: TypeDeclInfo[] = [];
         const info = extractRecord(synName, innerType, f.node, undefined, extra);
-        if (info) { typeDecls.push(...extra); typeDecls.push(info); knownTypes.add(synName); }
+        if (info) { typeDecls.push(...extra); typeDecls.push(info); knownTypes.add(synName); _synthesizedNames.add(synName); }
       }
       fn.returnType = wrapOptional ? `${synName} | undefined` : synName;
       // Also resolve imported types referenced in the return type's fields
@@ -2754,9 +3691,16 @@ export function extractModule(sourceFile: SourceFile, options: LscOptions = DEFA
     classes.push({ name: cls.getName() ?? "Anonymous", fields, methods });
   }
 
+  unifyLiteralUnions(typeDecls, [...functions, ...classes.flatMap(c => c.methods)]);
+  unifyStructuralTypes({ typeDecls, externs: Array.from(_externs.values()), constants, functions, classes });
+
   // Clear the synth-union accumulator so typeToString reverts to plain
   // union stringification outside of an extractModule call.
   _synthArrayUnions = null;
+
+  // Constants that copied cross-file contracts name, known only once every body has registered its externs. A
+  // constant this module already declares or imports is the same declaration; any other same-named one is refused.
+  constants.unshift(...importedConstants(sourceFile, new Set(constants.map(c => c.name)), false, _externContractConsts));
 
   return {
     file: sourceFile.getFilePath(),
@@ -2774,5 +3718,7 @@ if (process.argv[1]?.match(/extract\.(ts|js)$/)) {
   const file = process.argv[2];
   if (!file) { console.error("Usage: extract <file.ts>"); process.exit(1); }
   const proj = new Project({ compilerOptions: { strict: true, target: ScriptTarget.ESNext, lib: ["lib.esnext.d.ts"] } });
-  console.log(JSON.stringify(extractModule(proj.addSourceFileAtPath(file)), null, 2));
+  const sourceFile = proj.addSourceFileAtPath(file);
+  desugarMessageUnions(sourceFile);
+  console.log(JSON.stringify(extractModule(sourceFile), null, 2));
 }

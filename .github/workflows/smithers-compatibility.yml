@@ -1,0 +1,29 @@
+name: Smithers compiler verification
+on:
+  push:
+    branches: [smithers/v0.6.6]
+  pull_request:
+    branches: [smithers/v0.6.6]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compiler:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - run: npm run typecheck
+      - uses: ./.github/actions/setup-dafny
+        with:
+          dafny-version: 4.11.0
+      - run: npm test

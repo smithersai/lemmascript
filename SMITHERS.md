@@ -81,12 +81,9 @@ Each patch is offered back upstream later. Will decides any GitHub contribution.
 
 ## Check
 
-`npm run build`, then `npm test`. The fixtures need `dafny` on
-`PATH`; `apps/vibelang/verify/.tools/bin` has it. The Effect Schema fixtures resolve `effect` from this package's
-`devDependencies`, at the monorepo's version.
+Run `npm ci`, `npm run build`, and `npm run typecheck` from the repository root. With Dafny 4.11.0 on `PATH`, `npm test` runs the TypeScript regression tests and the Dafny fixtures. The lockfile pins the verification toolchain and the Effect version used by the schema fixtures.
 
-Proof harnesses consume `Package.compilerSources` from `PACKAGE.ts` (`//packages/lemmascript:compilerSources`)
-as a data dependency. This keeps compiler changes in their cache identity while each package owns its source globs.
+The [Smithers VibeLang proof harness](https://github.com/smithersai/smithers/tree/b27d6b95153a375ee7000625cc4253de0b2c7018/apps/vibelang/verify) records how the factory used this compiler. Pin a commit on the `smithers/v0.6.6` branch to reproduce its behavior.
 
 Generic union match lowering resolves the base declaration while retaining the instantiated scrutinee type. Both pure and imperative Value/Empty branches are covered by generic-union-match and its false twin; the function and declaration use different generic parameter names.
 

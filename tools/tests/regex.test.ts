@@ -7,6 +7,7 @@ const patterns = [
   "[.!?][\"'`)\\]]*$", "^([a-z]+)(?:\\(([^)]*)\\))?!?:\\s", "^([A-Za-z][\\w./-]*):\\s", "^[A-Za-z0-9][A-Za-z0-9-]*:", "^[ \\t]",
   "^Mythical:\\s*(m\\d+)$", "^decisions\\/[0-9]{4}-", "VL-[0-9]+", "\\.md$", "^(Validation|Tests?|Regression|Before|After):\\s*(.+)$",
   "^(?:[A-Z][\\w-]*:\\s|[-*•]\\s|\\d+[.)]\\s)", "a{2,3}b", "x{0,}y", "(ab|c)+d?", "[^a-c]+", ".", "^$", "", "a*?b+?",
+  "[]", "[^]", "a??", "a{1,2}?", "a\\\\$", "^a\\\\$", "^a\\$$",
 ];
 const alphabet = ["a", "b", "c", "d", "x", "y", ".", "!", "?", ")", "]", "'", ":", " ", "\t", "\n", "-", "(", "m", "1", "7", "V", "L", "M", "T", "e", "s", "/", "•", " "];
 
@@ -32,7 +33,9 @@ test("the language semantics answers test exactly as the native RegExp", () => {
 
 test("patterns outside the subset are refused by name", () => {
   for (const [source, flags, why] of [["\\bnyc-\\d+\\b", "", /word boundary/], ["a(?=b)", "", /lookaround/], ["(a)\\1", "", /backreference/],
-    ["a", "i", /flags/], ["a", "g", /flags/], ["^a|b", "", /alternation beside an anchor/], ["a^b", "", /anchor/], ["\\p{L}", "", /escape/]] as const) {
+    ["a", "i", /flags/], ["a", "g", /flags/], ["^a|b", "", /alternation beside an anchor/], ["a^b", "", /anchor/], ["\\p{L}", "", /escape/],
+    ["a**", "", /nothing to repeat/], ["a++", "", /nothing to repeat/], ["a?+", "", /nothing to repeat/], ["a{1,2}??", "", /nothing to repeat/],
+    ["[a$", "", /unclosed class/]] as const) {
     assert.throws(() => parsePattern(source, flags), (e: unknown) => e instanceof RegexRefused && why.test((e as Error).message), `/${source}/${flags}`);
   }
 });

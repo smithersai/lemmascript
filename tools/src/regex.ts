@@ -82,26 +82,26 @@ export function parsePattern(source: string, flags: string): Pattern {
     return out;
   }
   function quantified(r: Re): Re {
-    for (;;) {
-      const c = source[at];
-      if (at >= end) return r;
-      if (c === "*") { at++; r = { kind: "star", a: r }; }
-      else if (c === "+") { at++; r = cat(r, { kind: "star", a: r }); }
-      else if (c === "?") { at++; r = { kind: "alt", a: r, b: EPS }; }
-      else if (c === "{" && /^\{\d+(,\d*)?\}/.test(source.slice(at, end))) {
-        const [, lo, comma, hi] = /^\{(\d+)(,)?(\d*)\}/.exec(source.slice(at, end))!;
-        at += /^\{\d+(,\d*)?\}/.exec(source.slice(at, end))![0].length;
-        const m = Number(lo), n = comma === undefined ? m : hi === "" ? Infinity : Number(hi);
-        if (n < m) fail("a quantifier {m,n} with n < m");
-        if (m > MAX_REPEAT || (n !== Infinity && n > MAX_REPEAT)) fail(`a repeat count above ${MAX_REPEAT}`);
-        let out: Re = EPS;
-        for (let i = 0; i < m; i++) out = cat(out, r);
-        if (n === Infinity) out = cat(out, { kind: "star", a: r });
-        else for (let i = m; i < n; i++) out = cat(out, { kind: "alt", a: r, b: EPS });
-        r = out;
-      } else return r;
-      if (at < end && source[at] === "?") at++; // lazy: the same language
-    }
+    if (at >= end) return r;
+    const c = source[at];
+    if (c === "*") { at++; r = { kind: "star", a: r }; }
+    else if (c === "+") { at++; r = cat(r, { kind: "star", a: r }); }
+    else if (c === "?") { at++; r = { kind: "alt", a: r, b: EPS }; }
+    else if (c === "{" && /^\{\d+(,\d*)?\}/.test(source.slice(at, end))) {
+      const match = /^\{(\d+)(,)?(\d*)\}/.exec(source.slice(at, end))!;
+      const [, lo, comma, hi] = match;
+      at += match[0].length;
+      const m = Number(lo), n = comma === undefined ? m : hi === "" ? Infinity : Number(hi);
+      if (n < m) fail("a quantifier {m,n} with n < m");
+      if (m > MAX_REPEAT || (n !== Infinity && n > MAX_REPEAT)) fail(`a repeat count above ${MAX_REPEAT}`);
+      let out: Re = EPS;
+      for (let i = 0; i < m; i++) out = cat(out, r);
+      if (n === Infinity) out = cat(out, { kind: "star", a: r });
+      else for (let i = m; i < n; i++) out = cat(out, { kind: "alt", a: r, b: EPS });
+      r = out;
+    } else return r;
+    if (at < end && source[at] === "?") at++; // lazy: the same language
+    return r;
   }
   function atom(): Re {
     const c = source[at]!;
@@ -152,21 +152,17 @@ export function parsePattern(source: string, flags: string): Pattern {
     const neg = source[at] === "^";
     if (neg) at++;
     const ranges: Array<readonly [number, number]> = [];
-    let first = true;
-    while (at < source.length && (source[at] !== "]" || false)) {
-      if (source[at] === "]" && !first) break;
-      first = false;
+    while (at < end && source[at] !== "]") {
       const lo = classAtom();
-      if (source[at] === "-" && source[at + 1] !== "]" && at + 1 < source.length) {
+      if (source[at] === "-" && at + 1 < end && source[at + 1] !== "]") {
         at++;
         const hi = classAtom();
         if (lo.length !== 1 || hi.length !== 1) fail("a class range over a class escape");
         if (hi[0]![0] < lo[0]![0]) fail("a class range out of order");
         ranges.push([lo[0]![0], hi[0]![1]]);
       } else ranges.push(...lo);
-      if (source[at] === "]") break;
     }
-    if (source[at] !== "]") fail("an unclosed class");
+    if (at >= end || source[at] !== "]") fail("an unclosed class");
     at++;
     return { kind: "cls", ranges, neg };
   }

@@ -1,0 +1,35 @@
+{
+  "apiVersion": 1,
+  "contributes": {
+    "triggers": [
+      {
+        "on": "cron",
+        "flow": "gardening",
+        "cron": "35 9 * * *",
+        "timezone": "America/Los_Angeles",
+        "overlap": "skip",
+        "catchUp": "none",
+        "title": "Daily lemmascript gardening"
+      },
+      {
+        "on": "manual",
+        "flow": "gardening",
+        "title": "Run daily lemmascript gardening"
+      },
+      {
+        "on": "cron",
+        "flow": "dafny-verify",
+        "cron": "40 3 * * *",
+        "timezone": "America/Los_Angeles",
+        "overlap": "skip",
+        "catchUp": "none",
+        "title": "Daily lemmascript standalone compiler, Dafny, and regex verification"
+      },
+      {
+        "on": "manual",
+        "flow": "dafny-verify",
+        "title": "Run lemmascript Dafny verification"
+      }
+    ]
+  }
+}

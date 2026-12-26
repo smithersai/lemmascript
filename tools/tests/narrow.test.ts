@@ -51,3 +51,29 @@ test("Lean preserves the branches of negated array tests on variables and paths"
   const output = emitLeanFile(typesFile);
   assert.equal([...output.matchAll(/\| \.NonArrayBranch [^\n]+ =>\s+1\s+\| _ =>\s+2/g)].length, 2, output);
 });
+
+test("nested negated array ternaries preserve the outer array branch", () => {
+  const project = new Project({ useInMemoryFileSystem: true, compilerOptions: {
+    strict: true, target: ScriptTarget.ESNext, lib: ["lib.esnext.d.ts"], types: [], skipLibCheck: true,
+  } });
+  const source = project.createSourceFile("nested-array-ternary.ts", `
+    export function classifyPair(left: string | number[], right: string | number[]): number {
+      return !Array.isArray(left) ? 1 : (!Array.isArray(right) ? 2 : 3);
+    }
+  `);
+  assert.deepEqual(project.getPreEmitDiagnostics(), [], "the regression must be valid TypeScript");
+  const { functions } = narrowModule(resolveModule(extractModule(source)));
+  const statement = functions[0].body[0];
+  assert.ok(statement?.kind === "return");
+  const outer = statement.value;
+  assert.ok(outer?.kind === "tagMatch");
+  assert.deepEqual(outer.cases.map(c => c.variant), ["NonArrayBranch"]);
+  assert.deepEqual(outer.cases[0].body, { kind: "num", value: 1, ty: { kind: "nat" } });
+
+  const inner = outer.fallthrough;
+  assert.ok(inner?.kind === "tagMatch");
+  assert.notDeepEqual(inner.scrutinee, outer.scrutinee);
+  assert.deepEqual(inner.cases.map(c => c.variant), ["NonArrayBranch"]);
+  assert.deepEqual(inner.cases[0].body, { kind: "num", value: 2, ty: { kind: "nat" } });
+  assert.deepEqual(inner.fallthrough, { kind: "num", value: 3, ty: { kind: "nat" } });
+});

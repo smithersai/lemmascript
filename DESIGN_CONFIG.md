@@ -191,3 +191,13 @@ merge the new generated header before verification.
 - `time-limit` / `extra-flags` as project defaults. `LemmaScript-files.txt` already carries them per file; adding a project-wide default is a registry entry away if a case study asks.
 - JSON Schema generation (`lsc config --schema`). Cheap follow-up from the registry; not needed to land.
 - Options in the Raw IR JSON (`lsc extract`). The IR already reflects their effect (`RawExtern.impure`).
+
+## Checking precedence
+
+A file can select `unicode-scalar` and `stdlib` even if its project defaults
+to `javascript-utf16` and `local`. Without a project file, `lsc config` still
+reads leading file directives and reports a null `configFile`. A directive
+after the first source statement is an error. See the [source CLI and
+configuration test commands](README.md#checking-file-options).
+
+Update the affected pages in the same change as a [linked test](.smithers/doc-tests.json). [Smithers dependency checks](https://github.com/smithersai/action/blob/9ffe28243c293febcd2731bfdc5abe06d56b2dc0/docs/impact.md)

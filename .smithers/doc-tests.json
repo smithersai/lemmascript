@@ -1,0 +1,10 @@
+{
+  "README.md": [
+    "tools/tests/config.test.ts",
+    "tools/tests/file-options.test.ts"
+  ],
+  "DESIGN_CONFIG.md": [
+    "tools/tests/config.test.ts",
+    "tools/tests/file-options.test.ts"
+  ]
+}

@@ -49,6 +49,25 @@ git -C ../velvet checkout lemma2
 
 The `lemma` branch is for the previous Velvet version. Use the Lean version pinned in `lean-toolchain` (currently 4.34.0); Lake resolves the Mathlib dependency. Velvet 2 does not require a Loom checkout or external Z3/cvc5 binaries. See [SPEC_LEAN.md](SPEC_LEAN.md) for the project layout and proof workflow.
 
+## Checking file options
+
+Run `lsc config src/search.ts` to see the options for that file. A leading
+`//@ option safe-slice true` comment sets the option for the file. The same
+words inside a template literal have no effect.
+
+The [configuration tests](tools/tests/config.test.ts) check which comments
+count as directives. The [CLI tests](tools/tests/file-options.test.ts)
+start the source CLI in temporary projects and check the options it reports.
+Run both from a source checkout with Node.js 26.
+
+```sh
+npm ci --ignore-scripts --no-audit --no-fund
+npm ci --prefix tools --ignore-scripts --no-audit --no-fund
+node --import tsx --test --test-concurrency=1 tools/tests/config.test.ts tools/tests/file-options.test.ts
+```
+
+Update the affected pages in the same change as a [linked test](.smithers/doc-tests.json). [Smithers dependency checks](https://github.com/smithersai/action/blob/9ffe28243c293febcd2731bfdc5abe06d56b2dc0/docs/impact.md)
+
 ## Usage
 
 ### Dafny backend

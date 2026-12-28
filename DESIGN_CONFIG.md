@@ -29,7 +29,7 @@ Per-function facts stay `//@` annotations (`pure`, `extern`, `havoc`); per-file 
 
 - **Discovery:** nearest `lemmascript.json` at or above the source file, same walk as `tsconfig.json` (`findTsConfig` in `lsc.ts` becomes a shared `findUp`). Absent file → defaults.
 - **`--config=<path>`** pins a specific file (CI matrices, fixtures). Same `--flag=value` form as every other flag.
-- **Batch mode** resolves per entry, so a `LemmaScript-files.txt` spanning two subprojects with different configs behaves as if each file were run alone. Parsed files are cached per path.
+- **Batch mode** resolves per entry, so a `LemmaScript-files.txt` spanning two subprojects with different configs behaves as if each file were run alone. The loader reuses parsed options for a path only while the file contents are unchanged.
 - **Layering, later wins:** built-in defaults ← `lemmascript.json` ← file-level option directives. Implement this by merging the explicit config and file layers first and resolving defaults and cross-key constraints once afterward. Keeping defaults out of the partial layers also leaves room for future dependent defaults.
 - **Per-file syntax:** one `//@ option <key> <value>` per line, at file level. Values use the same boolean or enum spelling as `lemmascript.json`, for example:
 

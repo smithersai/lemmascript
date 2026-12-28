@@ -1,8 +1,25 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
-import { parseFileOptions, resolveOptions, validateOptions } from "../src/config.ts";
+import { loadConfigOptions, parseFileOptions, resolveOptions, validateOptions } from "../src/config.ts";
+
+test("reloads and validates edits to the same config in one process", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "lsc-config-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const config = join(dir, "lemmascript.json");
+  const source = join(dir, "example.ts");
+
+  writeFileSync(config, '{"safe-slice":true}');
+  assert.equal(loadConfigOptions(source).explicit["safe-slice"], true);
+  writeFileSync(config, '{"safe-slice":false}');
+  assert.equal(loadConfigOptions(source).explicit["safe-slice"], false);
+  writeFileSync(config, "{");
+  assert.throws(() => loadConfigOptions(source), /lemmascript\.json: invalid JSON/);
+});
 
 test("parses a genuine leading option comment", () => {
   assert.deepEqual(

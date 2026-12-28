@@ -85,7 +85,7 @@ export const DEFAULT_OPTIONS = Object.freeze(Object.fromEntries(
 
 type AnyOptionSpec = OptionSpecs[keyof OptionSpecs];
 const KNOWN_KEYS = Object.keys(OPTION_SPECS) as (keyof OptionSpecs)[];
-const CONFIG_CACHE = new Map<string, ExplicitOptions>();
+const CONFIG_CACHE = new Map<string, { text: string; explicit: ExplicitOptions }>();
 
 function fail(source: string, message: string): never {
   throw new Error(`${source}: ${message}`);
@@ -303,18 +303,19 @@ export function loadConfigOptions(
   if (!configFile) return { explicit: {}, configFile: null };
   if (!existsSync(configFile)) fail(configFile, "config file not found");
 
-  const cached = CONFIG_CACHE.get(configFile);
-  if (cached) return { explicit: { ...cached }, configFile };
-
+  let text: string;
   let parsed: unknown;
   try {
-    parsed = JSON.parse(readFileSync(configFile, "utf8"));
+    text = readFileSync(configFile, "utf8");
+    const cached = CONFIG_CACHE.get(configFile);
+    if (cached?.text === text) return { explicit: { ...cached.explicit }, configFile };
+    parsed = JSON.parse(text);
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
     fail(configFile, `invalid JSON (${detail})`);
   }
   const explicit = validateOptions(parsed, configFile);
-  CONFIG_CACHE.set(configFile, explicit);
+  CONFIG_CACHE.set(configFile, { text, explicit });
   return { explicit: { ...explicit }, configFile };
 }
 

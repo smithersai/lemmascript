@@ -7,7 +7,7 @@
     "predev": "node scripts/sync-docs.mjs",
     "dev": "astro dev",
     "prebuild": "node scripts/sync-docs.mjs",
-    "build": "astro build",
+    "build": "astro build && node --experimental-vm-modules ../bench/frontend.mjs",
     "preview": "astro preview"
   },
   "dependencies": {

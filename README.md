@@ -51,6 +51,8 @@ The `lemma` branch is for the previous Velvet version. Use the Lean version pinn
 
 ## Checking file options
 
+The loader rereads `lemmascript.json` on each call in the same process. After you edit `safe-slice`, the next load sees the new setting. An invalid edit reports an invalid JSON error instead of returning the previous settings.
+
 Run `lsc config src/search.ts` to see the options for that file. A leading
 `//@ option safe-slice true` comment sets the option for the file. The same
 words inside a template literal have no effect.

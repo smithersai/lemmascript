@@ -305,7 +305,10 @@ jobs:
 
       - name: Verify extra Dafny files
         working-directory: ${{ matrix.self && '.' || '../case-study' }}
-        run: test -f ./check-extra.sh && ./check-extra.sh || true
+        run: |
+          if [ -f ./check-extra.sh ]; then
+            ./check-extra.sh
+          fi
 
       - name: Check generated Dafny files are up to date
         working-directory: ${{ matrix.self && '.' || '../case-study' }}
@@ -323,7 +326,7 @@ jobs:
         working-directory: ../case-study
         run: |
           rm src/allocate.guarded.ts
-          node ../LemmaScript/tools/dist/lsc.js guard src/allocate.ts
+          node "$GITHUB_WORKSPACE/tools/dist/lsc.js" guard src/allocate.ts
           git diff --exit-code -- '*.guarded.ts'
           untracked=$(git ls-files --others --exclude-standard -- '*.guarded.ts')
           if [ -n "$untracked" ]; then

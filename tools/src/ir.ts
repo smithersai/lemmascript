@@ -24,6 +24,7 @@ export type Expr =
   | { kind: "toInt"; expr: Expr }                               // nat → int coercion
   | { kind: "toReal"; expr: Expr }                             // int/nat → real coercion
   | { kind: "checkedUnwrap"; expr: Expr }                      // checked Option unwrap (.value / Option.get)
+  | { kind: "checkedToNat"; expr: Expr }                       // checked Int → Nat narrowing (requires 0 ≤ expr)
   | { kind: "index"; arr: Expr; idx: Expr }                // arr[idx]!
   | { kind: "stringIndex"; str: Expr; idx: Expr }          // one-element string at idx (in bounds)
   | { kind: "tupleLiteral"; elems: Expr[] }                // (a, b) — heterogeneous tuple literal
@@ -86,7 +87,37 @@ export interface MatchArm {
 
 // ── Statements ──────────────────────────────────────────────
 
+/** Exactly one arm runs. Its result is bound after the guarded calls finish. */
+export interface BranchBinding {
+  kind: "let-branch";
+  name: string;
+  type: Ty;
+  guard: { kind: "if" } | { kind: "some"; binder: string };
+  input: Expr;
+  then: Stmt[];
+  thenValue: Expr;
+  else: Stmt[];
+  elseValue: Expr;
+}
+
+/** Keep option binders in scope and reuse the backends' dependent guards. */
+export function branchBody(s: BranchBinding, finish: (value: Expr) => Stmt): Stmt {
+  const thenBody = [...s.then, finish(s.thenValue)];
+  const elseBody = [...s.else, finish(s.elseValue)];
+  if (s.guard.kind === "if") {
+    return { kind: "if", cond: s.input, then: thenBody, else: elseBody };
+  }
+  return {
+    kind: "match", scrutinee: s.input,
+    arms: [
+      { pattern: pCtor("some", s.guard.binder), body: thenBody },
+      { pattern: pCtor("none"), body: elseBody },
+    ],
+  };
+}
+
 export type Stmt =
+  | BranchBinding
   | { kind: "let"; name: string; type: Ty; mutable: boolean; value: Expr }
   | { kind: "assign"; target: string; value: Expr }
   | { kind: "bind"; target: string; value: Expr }         // x ← f a b (mutation)
@@ -278,7 +309,7 @@ export function anyExpr(e: Expr, pred: ExprPred): boolean {
     case "emptyMap": case "emptySet": case "havoc": case "default": return false;
     case "constructor": return e.args.some(a => anyExpr(a, pred));
     case "binop": return anyExpr(e.left, pred) || anyExpr(e.right, pred);
-    case "unop": case "toNat": case "toInt": case "toReal": case "checkedUnwrap": return anyExpr(e.expr, pred);
+    case "unop": case "toNat": case "toInt": case "toReal": case "checkedUnwrap": case "checkedToNat": return anyExpr(e.expr, pred);
     case "app": return e.args.some(a => anyExpr(a, pred));
     case "field": return anyExpr(e.obj, pred);
     case "index": return anyExpr(e.arr, pred) || anyExpr(e.idx, pred);
@@ -305,6 +336,9 @@ export function anyExprInStmt(s: Stmt, pred: ExprPred): boolean {
     case "ghostLet": case "ghostAssign": return anyExpr(s.value, pred);
     case "assert": return anyExpr(s.expr, pred);
     case "break": case "continue": return false;
+    case "let-branch":
+      return anyExpr(s.input, pred) || anyExprInStmts(s.then, pred) || anyExpr(s.thenValue, pred)
+        || anyExprInStmts(s.else, pred) || anyExpr(s.elseValue, pred);
     case "if": return anyExpr(s.cond, pred) || anyExprInStmts(s.then, pred) || anyExprInStmts(s.else, pred);
     case "match": return anyExpr(s.scrutinee, pred) || s.arms.some(a => anyExprInStmts(a.body, pred));
     case "while": return anyExpr(s.cond, pred) || s.invariants.some(i => anyExpr(i, pred))
@@ -347,6 +381,8 @@ export function bindsNameInStmts(stmts: Stmt[], name: string): boolean {
       case "let": case "let-bind": case "ghostLet": return s.name === name;
       case "assign": case "bind": case "ghostAssign": return s.target === name;
       case "forin": return s.idx === name || bindsNameInStmts(s.body, name);
+      case "let-branch": return s.name === name || (s.guard.kind === "some" && s.guard.binder === name)
+        || bindsNameInStmts(s.then, name) || bindsNameInStmts(s.else, name);
       case "if": return bindsNameInStmts(s.then, name) || bindsNameInStmts(s.else, name);
       case "while": return bindsNameInStmts(s.body, name);
       case "match": return s.arms.some(a => patternBinds(a.pattern, name) || bindsNameInStmts(a.body, name));

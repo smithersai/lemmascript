@@ -6,8 +6,8 @@
  */
 
 import type { TExpr, TStmt, TModule, Ty } from "./typedir.js";
-import { isBigInt, optAbsent, tyEqual } from "./typedir.js";
-import type { Expr, Stmt, Decl, Module, FnDef, FnDefByMethod, FnMethod, MatchArm, ConstDecl, MatchPattern } from "./ir.js";
+import { containsNat, isBigInt, optAbsent, tyEqual, unwrapAlias } from "./typedir.js";
+import type { BranchBinding, Expr, Stmt, Decl, Module, FnDef, FnDefByMethod, FnMethod, MatchArm, ConstDecl, MatchPattern } from "./ir.js";
 import { anyExpr, anyExprInStmts, pWild, pCtor, pLiteral, patternBinders, patternCtor } from "./ir.js";
 import type { TypeDeclInfo, VariantInfo } from "./types.js";
 import { freshName, freshNameWhere, isUserName } from "./names.js";
@@ -50,6 +50,7 @@ function mapExpr(e: Expr, f: (e: Expr) => Expr | null): Expr {
     case "toNat": return { ...e, expr: r(e.expr) };
     case "toInt": return { ...e, expr: r(e.expr) };
     case "toReal": return { ...e, expr: r(e.expr) };
+    case "checkedToNat":
     case "checkedUnwrap": return { ...e, expr: r(e.expr) };
     case "index": return { ...e, arr: r(e.arr), idx: r(e.idx) };
     case "stringIndex": return { ...e, str: r(e.str), idx: r(e.idx) };
@@ -81,6 +82,9 @@ function mapStmt(s: Stmt, f: (e: Expr) => Expr | null): Stmt {
     case "let-bind": return { ...s, value: r(s.value) };
     case "return": return { ...s, value: r(s.value) };
     case "break": case "continue": return s;
+    case "let-branch": return { ...s, input: r(s.input),
+      then: s.then.map(t => mapStmt(t, f)), thenValue: r(s.thenValue),
+      else: s.else.map(t => mapStmt(t, f)), elseValue: r(s.elseValue) };
     case "if": return { ...s, cond: r(s.cond), then: s.then.map(t => mapStmt(t, f)), else: s.else.map(t => mapStmt(t, f)) };
     case "match": {
       const scr = r(s.scrutinee);
@@ -114,7 +118,7 @@ function mapLambdaBody(x: Expr & { kind: "lambda" }, name: string, f: (e: Expr) 
     body.push(s.kind === "forin" && s.idx === name
       ? { ...s, bound: mapExpr(s.bound, f) }
       : mapStmt(s, f));
-    if ((s.kind === "let" || s.kind === "let-bind" || s.kind === "ghostLet") && s.name === name) shadowed = true;
+    if ((s.kind === "let" || s.kind === "let-bind" || s.kind === "let-branch" || s.kind === "ghostLet") && s.name === name) shadowed = true;
   }
   return { ...x, body };
 }
@@ -325,6 +329,14 @@ function buildWildcardMatchPattern(variantName: string, fields: { name: string }
 const _forofCounters = new Map<string, number>();
 function isNat(ty: Ty): boolean { return ty.kind === "nat"; }
 function isIntegral(ty: Ty): boolean { return ty.kind === "int" || ty.kind === "nat"; }
+
+/** Coerce an operand to signed `Int` in Lean so subtraction/negation never
+ *  elaborates in truncating `Nat`. Idempotent via `(e : Int)` emission; skip
+ *  re-wrapping an existing `toInt` or signed subtraction. */
+function asLeanInt(e: Expr): Expr {
+  if (e.kind === "toInt" || (e.kind === "binop" && e.op === "-")) return e;
+  return { kind: "toInt", expr: e };
+}
 function isArray(ty: Ty): boolean { return ty.kind === "array"; }
 function isUser(ty: Ty): boolean { return ty.kind === "user"; }
 function isRecordType(ty: Ty): boolean {
@@ -355,7 +367,7 @@ function valueTruthyCond(value: Expr, ty: Ty): Expr | null {
 /** Check if transformed lambda body contains monadic binds. */
 function isMonadicBody(stmts: Stmt[]): boolean {
   for (const s of stmts) {
-    if (s.kind === "let-bind" || s.kind === "bind") return true;
+    if (s.kind === "let-bind" || s.kind === "let-branch" || s.kind === "bind") return true;
     if (s.kind === "if" && (isMonadicBody(s.then) || isMonadicBody(s.else))) return true;
     if (s.kind === "while" && isMonadicBody(s.body)) return true;
     if (s.kind === "forin" && isMonadicBody(s.body)) return true;
@@ -549,7 +561,7 @@ function promoteAssignedLets(stmts: Stmt[]): Stmt[] {
   const collect = (ss: Stmt[]) => {
     for (const s of ss) {
       if (s.kind === "assign") assigned.add(s.target);
-      else if (s.kind === "if") { collect(s.then); collect(s.else); }
+      else if (s.kind === "if" || s.kind === "let-branch") { collect(s.then); collect(s.else); }
       else if (s.kind === "while" || s.kind === "forin") collect(s.body);
       else if (s.kind === "match") s.arms.forEach(a => collect(a.body));
     }
@@ -558,7 +570,7 @@ function promoteAssignedLets(stmts: Stmt[]): Stmt[] {
   if (assigned.size === 0) return stmts;
   const fix = (ss: Stmt[]): Stmt[] => ss.map(s => {
     const s2: Stmt = s.kind === "let" && !s.mutable && assigned.has(s.name) ? { ...s, mutable: true } : s;
-    if (s2.kind === "if") return { ...s2, then: fix(s2.then), else: fix(s2.else) };
+    if (s2.kind === "if" || s2.kind === "let-branch") return { ...s2, then: fix(s2.then), else: fix(s2.else) };
     if (s2.kind === "while" || s2.kind === "forin") return { ...s2, body: fix(s2.body) };
     if (s2.kind === "match") return { ...s2, arms: s2.arms.map(a => ({ ...a, body: fix(a.body) })) };
     return s2;
@@ -639,6 +651,63 @@ function lowerMinMaxSequence(e: TExpr, real: boolean, binds: Stmt[] | null): Exp
     ? { kind: "app", fn: "SeqIntToReal", args: [value] } : value;
 }
 
+/** Lower a call argument, narrowing signed `int` → `nat` with a nonnegativity
+ *  obligation on Lean when the callee parameter is declared `nat` (including
+ *  named `nat` aliases).
+ *  - Inside imperative Velvet method bodies (`binds` present), emit an
+ *    `assertGadget (0 ≤ arg)` WP obligation + `Int.toNat arg` so `requires`,
+ *    loop invariants, and `if` branches can all discharge it.
+ *  - Inside pure defs and specs (`binds === null`), emit `checkedToNat arg`
+ *    whose `0 ≤ arg` proof obligation is discharged from enclosing dependent
+ *    guards (`if _h : ...`, `∀ (_h : ...)`). */
+function lowerCallArg(arg: TExpr, paramTy: Ty | undefined, binds: Stmt[] | null): Expr {
+  const lowered = lowerExpr(arg, binds);
+  if (
+    _opts.backend === "lean" &&
+    paramTy &&
+    unwrapAlias(paramTy, resolveAliasInModule).kind === "nat" &&
+    unwrapAlias(arg.ty, resolveAliasInModule).kind === "int"
+  ) {
+    if (binds) {
+      binds.push({ kind: "assert", expr: { kind: "binop", op: "≤", left: { kind: "num", value: 0 }, right: lowered } });
+      return { kind: "app", fn: "_root_.Int.toNat", args: [lowered] };
+    }
+    return { kind: "checkedToNat", expr: lowered };
+  }
+  return lowered;
+}
+
+/** The guard has already run. Lift calls into the selected arm only, so their
+ *  preconditions and any references to a pattern binder stay under its guard. */
+function lowerBranch(
+  guard: BranchBinding["guard"], input: Expr, yes: TExpr, no: TExpr, type: Ty, binds: Stmt[] | null,
+): Expr {
+  const thenBinds: Stmt[] | null = binds ? [] : null;
+  const elseBinds: Stmt[] | null = binds ? [] : null;
+  function lowerArm(arm: TExpr, statements: Stmt[] | null): Expr {
+    const value = lowerExpr(arm, statements);
+    if (type.kind === "optional") return wrapOptionalBranch(value, arm);
+    if (type.kind === "nullish") return wrapNullishBranch(value, arm);
+    return value;
+  }
+  const thenValue = lowerArm(yes, thenBinds);
+  const elseValue = lowerArm(no, elseBinds);
+  if (binds && thenBinds && elseBinds && (thenBinds.length || elseBinds.length)) {
+    const name = freshName(`_branch${_branchCounter++}`);
+    binds.push({ kind: "let-branch", name, type, guard, input,
+      then: thenBinds, thenValue, else: elseBinds, elseValue });
+    return varE(name);
+  }
+  if (guard.kind === "if") return { kind: "if", cond: input, then: thenValue, else: elseValue };
+  return {
+    kind: "match", scrutinee: input,
+    arms: [
+      { pattern: pCtor("some", guard.binder), body: thenValue },
+      { pattern: pCtor("none"), body: elseValue },
+    ],
+  };
+}
+
 function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
   // Lean spreads are checked Option operations. Lift even a syntactically pure
   // call so total correctness requires the combined array to be nonempty.
@@ -654,6 +723,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
     }
     return value;
   }
+
   // Monadic lifting: extract embedded method calls to let-binds.
   // `callKind: "method"` means a global var-fn call (classifyCall returns
   // "method" only for `fn.kind === "var"`). Receiver method calls have
@@ -661,7 +731,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
   // they become `methodCall`.
   if (binds && e.kind === "call" && e.callKind === "method" && e.fn.kind === "var") {
     const name = freshName(`_t${_liftCounter++}`);
-    const args = e.args.map(a => lowerExpr(a, binds));
+    const args = e.args.map((a, i) => lowerCallArg(a, e.paramTys?.[i], binds));
     binds.push({ kind: "let-bind", name, value: { kind: "app", fn: e.fn.name, args } });
     return { kind: "var", name };
   }
@@ -761,7 +831,11 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
         lowerExpr(e.expr, binds);  // preserve any lifted side effects; value is the constant false
         return { kind: "bool", value: false };
       }
-      return { kind: "unop", op: e.op === "!" ? "¬" : e.op, expr: lowerExpr(e.expr, binds) };
+      const inner = lowerExpr(e.expr, binds);
+      if (_opts.backend === "lean" && e.op === "-" && e.ty.kind === "int" && e.expr.kind !== "bigint") {
+        return { kind: "unop", op: "-", expr: asLeanInt(inner) };
+      }
+      return { kind: "unop", op: e.op === "!" ? "¬" : e.op, expr: inner };
 
     case "binop": {
       // Implication: flatten (A && B) ==> C → implies [A, B] C
@@ -1207,6 +1281,17 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
           };
           return { kind: "binop", op: OP_MAP[e.op] ?? e.op, left: lift(e.left), right: lift(e.right) };
         }
+        // Preserve signed subtraction in Lean: without Int operand casts, Lean
+        // elaborates `Nat - Nat` (and un-ascribed locals/array literals that
+        // defaulted to Nat) as saturating `Nat.sub` (#429).
+        if (_opts.backend === "lean" && e.op === "-" && e.ty.kind === "int") {
+          return {
+            kind: "binop",
+            op: "-",
+            left: asLeanInt(lowerExpr(e.left, binds)),
+            right: asLeanInt(lowerExpr(e.right, binds)),
+          };
+        }
       }
       return {
         kind: "binop",
@@ -1274,23 +1359,23 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       return { kind: "field", obj: transformExpr(e.obj), field: e.field, datatypeField: isRecordType(e.obj.ty) };
 
     case "index": {
-      if (e.obj.ty.kind === "string") {
-        return { kind: "stringIndex", str: lowerExpr(e.obj, binds), idx: lowerExpr(e.idx, binds) };
-      }
-      const idx = transformExpr(e.idx);
+      // Preserve receiver-before-index order and the enclosing branch's scope.
+      const obj = lowerExpr(e.obj, binds);
+      const idx = lowerExpr(e.idx, binds);
+      if (e.obj.ty.kind === "string") return { kind: "stringIndex", str: obj, idx };
       if (e.obj.ty.kind === "tuple") {
         // resolve guarantees a numeric-literal index here; project at that slot.
-        return { kind: "tupleProj", obj: transformExpr(e.obj), index: (e.idx as { value: number }).value, arity: e.obj.ty.elems.length };
+        return { kind: "tupleProj", obj, index: (e.idx as { value: number }).value, arity: e.obj.ty.elems.length };
       }
       if (e.obj.ty.kind === "map") {
         // Mirrors the .get() → .getDirect switch at line ~453: when resolve has
         // narrowed the index type to non-optional (via `k in m` atoms in scope),
         // emit direct access; otherwise keep the Option-producing `get`.
         const method = e.ty.kind !== "optional" ? "getDirect" : "get";
-        return { kind: "methodCall", obj: transformExpr(e.obj), objTy: e.obj.ty, method, args: [idx], monadic: false };
+        return { kind: "methodCall", obj, objTy: e.obj.ty, method, args: [idx], monadic: false };
       }
       const wrappedIdx = isArray(e.obj.ty) && !isNat(e.idx.ty) ? { kind: "toNat" as const, expr: idx } : idx;
-      return { kind: "index", arr: transformExpr(e.obj), idx: wrappedIdx };
+      return { kind: "index", arr: obj, idx: wrappedIdx };
     }
 
     case "call": {
@@ -1531,7 +1616,8 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
         };
       }
       const prefix = e.callKind === "spec-pure" && _opts.backend === "lean" ? "Pure." : "";
-      const callArgs = e.args.map(a => lowerExpr(a, binds));
+      const paramTys = e.paramTys ?? (e.fn.ty.kind === "fn" ? e.fn.ty.params : undefined);
+      const callArgs = e.args.map((a, i) => lowerCallArg(a, paramTys?.[i], binds));
       // Zero-parameter closures are emitted as `fun () => ...` in Lean (`Unit → T`),
       // so calling one must supply `()`. Top-level 0-arg defs/methods do not carry
       // a `fn` variable type and stay bare names.
@@ -1795,29 +1881,7 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       // negation forms (`!s` → `s == ""`).  Optional conds are already
       // rewritten to someMatch by narrow.ts.
       const cond = lowerExpr(asCondition(e.cond), binds);
-      const thenBinds: Stmt[] | null = binds ? [] : null;
-      const elseBinds: Stmt[] | null = binds ? [] : null;
-      let thenExpr = lowerExpr(e.then, thenBinds);
-      let elseExpr = lowerExpr(e.else, elseBinds);
-      if (e.ty.kind === "optional") {
-        thenExpr = wrapOptionalBranch(thenExpr, e.then);
-        elseExpr = wrapOptionalBranch(elseExpr, e.else);
-      } else if (e.ty.kind === "nullish") {
-        thenExpr = wrapNullishBranch(thenExpr, e.then);
-        elseExpr = wrapNullishBranch(elseExpr, e.else);
-      }
-      if (binds && (thenBinds?.length || elseBinds?.length)) {
-        const name = freshName(`_branch${_branchCounter++}`);
-        // Both arms assign before the result is read. This initializer is not
-        // observable and supplies no assumption about the selected result.
-        binds.push({ kind: "let", name, type: e.ty, mutable: true,
-          value: { kind: _opts.backend === "dafny" ? "havoc" : "default", type: e.ty } });
-        binds.push({ kind: "if", cond,
-          then: [...(thenBinds ?? []), { kind: "assign", target: name, value: thenExpr }],
-          else: [...(elseBinds ?? []), { kind: "assign", target: name, value: elseExpr }] });
-        return { kind: "var", name };
-      }
-      return { kind: "if", cond, then: thenExpr, else: elseExpr };
+      return lowerBranch({ kind: "if" }, cond, e.then, e.else, e.ty, binds);
     }
 
     case "optChain": {
@@ -1893,40 +1957,14 @@ function lowerExpr(e: TExpr, binds: Stmt[] | null): Expr {
       return { kind: "checkedUnwrap", expr: lowerExpr(e.expr, binds) };
 
     case "someMatch": {
-      let someBody: Expr;
-      let scrutinee: Expr | string;
+      // Access paths narrow to the binder. Complex expressions (such as
+      // optional chains) already refer to that binder in their present arm.
       const path = asTAccessPath(e.scrutinee);
-      if (path) {
-        // Pure access path (var or any depth of obj.f.g.h) — substitute the
-        // path with the binder pre-lowering.
-        const replaced = replacePathInTExpr(e.someBody, path, e.binder, e.binderTy);
-        someBody = lowerExpr(replaced, binds);
-        // Bare-var shortcut, but route \result through lowerExpr so the
-        // lemma-side replaceVar pass can substitute it with the function call.
-        scrutinee = path.fields.length === 0 && path.rootVar !== "\\result"
-          ? varE(path.rootVar)
-          : lowerExpr(e.scrutinee, binds);
-      } else {
-        // Complex scrutinee — narrow pre-bound the someBody to use the binder directly,
-        // so no substitution needed. Used by optChain rewrites.
-        someBody = lowerExpr(e.someBody, binds);
-        scrutinee = lowerExpr(e.scrutinee, binds);
-      }
-      let noneBody = lowerExpr(e.noneBody, binds);
-      if (e.ty.kind === "optional") {
-        someBody = wrapOptionalBranch(someBody, e.someBody);
-        noneBody = wrapOptionalBranch(noneBody, e.noneBody);
-      } else if (e.ty.kind === "nullish") {
-        someBody = wrapNullishBranch(someBody, e.someBody);
-        noneBody = wrapNullishBranch(noneBody, e.noneBody);
-      }
-      return {
-        kind: "match", scrutinee,
-        arms: [
-          { pattern: pCtor("some", e.binder), body: someBody },
-          { pattern: pCtor("none"), body: noneBody },
-        ],
-      };
+      const some = path ? replacePathInTExpr(e.someBody, path, e.binder, e.binderTy) : e.someBody;
+      const input = path && path.fields.length === 0 && path.rootVar !== "\result"
+        ? varE(path.rootVar)
+        : lowerExpr(e.scrutinee, binds);
+      return lowerBranch({ kind: "some", binder: e.binder }, input, some, e.noneBody, e.ty, binds);
     }
 
     case "tagMatch": {
@@ -2329,7 +2367,7 @@ function stmtsUseVar(stmts: Stmt[], name: string): boolean {
  */
 function matchToIfChains(stmts: Stmt[]): Stmt[] {
   return stmts.flatMap((s): Stmt[] => {
-    if (s.kind === "if") return [{ ...s, then: matchToIfChains(s.then), else: matchToIfChains(s.else) }];
+    if (s.kind === "if" || s.kind === "let-branch") return [{ ...s, then: matchToIfChains(s.then), else: matchToIfChains(s.else) }];
     if (s.kind === "while") return [{ ...s, body: matchToIfChains(s.body) }];
     if (s.kind === "forin") return [{ ...s, body: matchToIfChains(s.body) }];
     if (s.kind !== "match") return [s];
@@ -2591,6 +2629,86 @@ function transformSpecExpr(e: TExpr): Expr {
   } finally {
     _inSpec = prev;
   }
+}
+
+/** Resolve a named type alias in `typeDecls` to its underlying type. */
+function resolveAliasInModule(name: string, typeDecls: TypeDeclInfo[] = _typeDecls): Ty | undefined {
+  const decl = declOf(typeDecls, name) ?? declOf(typeDecls, tyBaseName(name));
+  return decl?.kind === "alias" ? decl.aliasOfTy : undefined;
+}
+
+/** True only when `e` is guaranteed to elaborate as a Lean `Nat` term
+ *  (non-negative literals, `nat` vars/fields/array elements, `.length`/`.size`/`.toNat`,
+ *  and `nat` `+`/`*`/conditionals built from them). Excludes expressions whose
+ *  resolver type may be `nat` while Lean elaborates them as `Int` (e.g. `x || 0`
+ *  when `x : Int`). */
+function isGuaranteedLeanNat(e: TExpr): boolean {
+  switch (e.kind) {
+    case "num":
+      return Number.isInteger(e.value) && e.value >= 0;
+    case "var":
+      return unwrapAlias(e.ty, resolveAliasInModule).kind === "nat";
+    case "field":
+      if (e.field === "length" && (e.obj.ty.kind === "array" || e.obj.ty.kind === "string")) return true;
+      if (e.field === "size" && (e.obj.ty.kind === "map" || e.obj.ty.kind === "set")) return true;
+      if (e.field === "toNat" && isIntegral(unwrapAlias(e.obj.ty, resolveAliasInModule))) return true;
+      return unwrapAlias(e.ty, resolveAliasInModule).kind === "nat";
+    case "index":
+      return isArray(e.obj.ty) && unwrapAlias(e.ty, resolveAliasInModule).kind === "nat";
+    case "binop":
+      return (e.op === "+" || e.op === "*") &&
+        unwrapAlias(e.ty, resolveAliasInModule).kind === "nat" &&
+        isGuaranteedLeanNat(e.left) && isGuaranteedLeanNat(e.right);
+    case "conditional":
+      return unwrapAlias(e.ty, resolveAliasInModule).kind === "nat" &&
+        isGuaranteedLeanNat(e.then) && isGuaranteedLeanNat(e.else);
+    default:
+      return false;
+  }
+}
+
+/** Try to lower a spec expression directly as a Lean `Nat` when its value is
+ *  extensionally identical to `Int.toNat (transformSpecExpr(e))`:
+ *  - any expression guaranteed to elaborate as Lean `Nat`,
+ *  - `a - b` where `a` lowers directly to `Nat` and `b` is guaranteed Lean `Nat`
+ *    (`Int.toNat (a - b) = Int.toNat a - b` in `Nat`),
+ *  - `c ? t : f` where both branches lower directly to `Nat`.
+ *  Returns `null` when a signed `Int` value can affect the result or when the
+ *  emitted Lean type is uncertain (e.g. `(x || 0) - i`, `(a - b) + 1`, `a - (b - c)`). */
+function tryLowerAsNat(e: TExpr): Expr | null {
+  if (isGuaranteedLeanNat(e)) {
+    return transformSpecExpr(e);
+  }
+  if (e.kind === "binop" && e.op === "-" && isGuaranteedLeanNat(e.right)) {
+    const left = tryLowerAsNat(e.left);
+    if (left) return { kind: "binop", op: "-", left, right: transformSpecExpr(e.right) };
+  }
+  if (e.kind === "conditional") {
+    const t = tryLowerAsNat(e.then);
+    const f = tryLowerAsNat(e.else);
+    if (t && f) return { kind: "if", cond: transformSpecExpr(asCondition(e.cond)), then: t, else: f };
+  }
+  return null;
+}
+
+/** Lower a loop `decreasing` or pure recursive `termination_by` measure.
+ *  Lean requires a well-founded `Nat` measure. When `tryLowerAsNat` succeeds,
+ *  emit the equivalent `Nat` term directly for readability and simpler VCs.
+ *  Otherwise, integral measures (including uncertain-type `nat` expressions like
+ *  `x || 0` and `Math.floor(xs.length)`) convert via prefix `Int.toNat (...)`,
+ *  which supplies an expected `Int` type so both `Int` and `Nat` terms coerce
+ *  cleanly instead of failing elaboration. */
+function transformDecreasesExpr(e: TExpr): Expr {
+  if (_opts.backend === "lean") {
+    const natExpr = tryLowerAsNat(e);
+    if (natExpr) return natExpr;
+    const lowered = transformSpecExpr(e);
+    if (isIntegral(unwrapAlias(e.ty, resolveAliasInModule))) {
+      return { kind: "app", fn: "_root_.Int.toNat", args: [lowered] };
+    }
+    return lowered;
+  }
+  return transformSpecExpr(e);
 }
 // Active narrowing write-back frames (`someMatch` unwraps & union variant arms).
 let _writeBackFrames: WriteBackFrame[] = [];
@@ -2857,10 +2975,21 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
           ];
         }
       }
-      // Top-level method call → direct monadic bind, no lifting needed
-      if (s.value.kind === "call" && s.value.callKind === "method")
-        return [{ kind: "bind", target: s.target, value: transformExpr(s.value) }, ...emitWriteBacksForTarget(s.target, _writeBackFrames)];
+      // Reuse ordinary call/builtin lowering (`liftMethodCalls`), then fold a
+      // trailing top-level lifted call directly into `target ← call` so we
+      // preserve builtin dispatch (e.g. `Math.max(...xs)` → `LemmaScript.maxOfArray`)
+      // and checked `Nat` call-argument assertions without a redundant temporary.
       const { binds, expr } = liftMethodCalls(s.value);
+      const last = binds[binds.length - 1];
+      if (s.value.kind === "call" && last?.kind === "let-bind" &&
+          expr.kind === "var" && expr.name === last.name) {
+        if (last.name === `_t${_liftCounter - 1}`) _liftCounter--;
+        return [
+          ...binds.slice(0, -1),
+          { kind: "bind", target: s.target, value: last.value },
+          ...emitWriteBacksForTarget(s.target, _writeBackFrames),
+        ];
+      }
       return [...binds, { kind: "assign", target: s.target, value: expr }, ...emitWriteBacksForTarget(s.target, _writeBackFrames)];
     }
 
@@ -2971,7 +3100,7 @@ function transformStmt(s: TStmt, typeDecls: TypeDeclInfo[]): Stmt[] {
         kind: "while",
         cond: transformExpr(asCondition(s.cond)),
         invariants: s.invariants.map(transformSpecExpr),
-        decreasing: s.decreases ? transformSpecExpr(s.decreases) : null,
+        decreasing: s.decreases ? transformDecreasesExpr(s.decreases) : null,
         doneWith: s.doneWith ? transformSpecExpr(s.doneWith) : null,
         body: eliminateTopLevelContinue(transformStmts(s.body, typeDecls)),
       }];
@@ -3236,7 +3365,12 @@ function transformPureBody(stmts: TStmt[], typeDecls: TypeDeclInfo[]): Expr | nu
         }
         const restExpr = transformPureBody(rest, typeDecls);
         if (!restExpr) return null;
-        return { kind: "let", name: s.name, value: transformExpr(s.init), body: restExpr };
+        // Preserve explicit `nat` annotations (including named `nat` aliases) on
+        // immutable pure locals so Lean enforces the Nat type rather than silently
+        // inferring Int (#429).
+        const resolveAliasTy = (name: string): Ty | undefined => resolveAliasInModule(name, typeDecls);
+        const type = _opts.backend === "lean" && containsNat(s.ty, resolveAliasTy) ? s.ty : undefined;
+        return { kind: "let", name: s.name, ...(type ? { type } : {}), value: transformExpr(s.init), body: restExpr };
       }
       case "if": {
         // Append rest to both branches so nested ifs that fall through
@@ -3519,10 +3653,11 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
   for (const fn of mod.functions) {
     if (!fn.isPure) continue;
     const body = transformPureBody(fn.body, mod.typeDecls);
+    if (!body && !fn.forcePure) continue;
+    // Both forms of a pure function prove the same postconditions about its result.
+    const fnCall: Expr = { kind: "app", fn: fn.name, args: fn.params.map(p => ({ kind: "var" as const, name: p.name })) };
+    const ensures = fn.ensures.map(e => replaceVar(transformSpecExpr(e), "\\result", fnCall));
     if (body) {
-      // For pure-function lemmas, replace \result with the function call.
-      const fnCall: Expr = { kind: "app", fn: fn.name, args: fn.params.map(p => ({ kind: "var" as const, name: p.name })) };
-      const ensures = fn.ensures.map(e => replaceVar(transformSpecExpr(e), "\\result", fnCall));
       pureDefs.push({
         kind: "def",
         name: fn.name,
@@ -3531,10 +3666,10 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
         returnType: fn.returnTy,
         requires: fn.requires.map(transformSpecExpr),
         ensures,
-        decreases: fn.decreases ? transformSpecExpr(fn.decreases) : null,
+        decreases: fn.decreases ? transformDecreasesExpr(fn.decreases) : null,
         body,
       });
-    } else if (fn.forcePure) {
+    } else {
       // //@ pure but body can't be auto-converted — emit function by method
       _forofCounters.clear();
       _writeBackFrames = [];
@@ -3546,8 +3681,8 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
         params: fn.params.map(p => ({ name: p.name, type: p.ty })),
         returnType: fn.returnTy,
         requires: fn.requires.map(transformSpecExpr),
-        ensures: fn.ensures.map(transformSpecExpr),
-        decreases: fn.decreases ? transformSpecExpr(fn.decreases) : null,
+        ensures,
+        decreases: fn.decreases ? transformDecreasesExpr(fn.decreases) : null,
         methodBody,
       });
     }
@@ -3697,7 +3832,7 @@ export function transformModule(mod: TModule, specImport?: string, moduleBaseOve
         returnType: fn.returnTy,
         requires: fn.requires.map(transformSpecExpr),
         ensures,
-        decreases: fn.decreases ? transformSpecExpr(fn.decreases) : null,
+        decreases: fn.decreases ? transformDecreasesExpr(fn.decreases) : null,
         body,
       };
     });

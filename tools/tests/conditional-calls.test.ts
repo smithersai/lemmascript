@@ -45,7 +45,7 @@ test("source calls only the selected branch, including nested and optional resul
 function callDepths(stmts: Stmt[], depth = 0): number[] {
   return stmts.flatMap(s => {
     if (s.kind === "let-bind" && s.value.kind === "app" && s.value.fn === "checkedIncrement") return [depth];
-    if (s.kind === "if") return [...callDepths(s.then, depth + 1), ...callDepths(s.else, depth + 1)];
+    if (s.kind === "if" || s.kind === "let-branch") return [...callDepths(s.then, depth + 1), ...callDepths(s.else, depth + 1)];
     return [];
   });
 }
@@ -61,6 +61,35 @@ for (const [backend, transform] of [["Dafny", transformModuleDafny], ["Lean", tr
       const method = defFile.decls.find(d => d.kind === "method" && d.name === name);
       assert.ok(method?.kind === "method", name);
       assert.deepEqual(callDepths(method.body), depths, name);
+    }
+  });
+
+  test(`${backend} guards calls in optional chains and fallbacks`, () => {
+    const mod = fixture(`
+      function checkedIncrement(value: number): number {
+        let next = value; next += 1; return next;
+      }
+      export function choose(x: number | undefined): number {
+        return x || checkedIncrement(1);
+      }
+      export function coalesce(x: number | undefined): number {
+        return x ?? checkedIncrement(1);
+      }
+      export function lookup(xs: number[] | undefined): number | undefined {
+        return xs?.[checkedIncrement(0)];
+      }
+    `);
+    const { defFile } = transform(mod);
+    for (const name of ["choose", "coalesce", "lookup"]) {
+      const method = defFile.decls.find(d => d.kind === "method" && d.name === name);
+      assert.ok(method?.kind === "method", name);
+      assert.deepEqual(callDepths(method.body), [1]);
+      const choice = method.body[0];
+      assert.ok(choice.kind === "let-branch" && choice.guard.kind === "some");
+      const present = name === "lookup";
+      assert.deepEqual(callDepths(choice.then), present ? [0] : []);
+      assert.deepEqual(callDepths(choice.else), present ? [] : [0]);
+      assert.equal(choice.input.kind, name === "choose" ? "match" : "var");
     }
   });
 
@@ -82,12 +111,14 @@ for (const [backend, transform] of [["Dafny", transformModuleDafny], ["Lean", tr
 test("a negative conditional arm is stored as an integer", () => {
   const { defFile } = transformModuleDafny(fixture());
   const text = emitDafnyFile(defFile);
-  assert.match(text, /var i_branch\d+: int := \*/);
+  assert.match(text, /var i_branch\d+: int;/);
+  assert.doesNotMatch(text, /var i_branch\d+: int :=/);
   assert.doesNotMatch(text, /var i_branch\d+: nat/);
   resetLeanModule();
   const lean = emitLeanFile(transformModuleLean(fixture()).defFile);
-  assert.match(lean, /let mut _branch\d+ : Int/);
-  assert.doesNotMatch(lean, /let mut _branch\d+ : Nat/);
+  assert.match(lean, /let _branch\d+ : Int ← \(do\n\s+if/);
+  assert.doesNotMatch(lean, /let (?:mut )?_branch\d+ : Nat/);
+  assert.doesNotMatch(lean, /let mut _branch\d+ : Int/);
 });
 
 test("new temporary names cannot capture source bindings", () => {
@@ -100,4 +131,34 @@ test("new temporary names cannot capture source bindings", () => {
   const temps = method.body.filter(s => s.kind === "let");
   assert.ok(temps.length > 0);
   assert.ok(temps.every(s => s.name !== "_branch0"));
+});
+
+test("optional || checks zero, preserves arrays and cannot capture the fallback", () => {
+  const mod = fixture(`
+    export function scalar(x: number | undefined, _oc0_val: number): number {
+      return x || _oc0_val;
+    }
+    export function collection(xs: number[] | undefined, backup: number[]): number[] {
+      return xs || backup;
+    }
+  `);
+  const resultOf = (name: string) => {
+    const stmt = mod.functions.find(fn => fn.name === name)?.body[0];
+    assert.ok(stmt?.kind === "return" && stmt.value.kind === "someMatch");
+    return stmt.value;
+  };
+  const scalar = resultOf("scalar");
+  assert.equal(scalar.noneBody.kind, "var");
+  assert.equal(scalar.noneBody.name, "_oc0_val");
+  const present = scalar.scrutinee;
+  assert.ok(present.kind === "someMatch" && present.someBody.kind === "conditional");
+  assert.notEqual(present.binder, "_oc0_val");
+  assert.notEqual(present.binder, scalar.binder);
+  assert.deepEqual(present.someBody.cond, present.someBody.then);
+  assert.deepEqual(present.someBody.else, present.noneBody);
+  const collection = resultOf("collection");
+  assert.equal(collection.scrutinee.kind, "var");
+  assert.equal(collection.scrutinee.name, "xs");
+  assert.equal(collection.noneBody.kind, "var");
+  assert.equal(collection.noneBody.name, "backup");
 });

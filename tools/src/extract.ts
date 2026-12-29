@@ -1160,7 +1160,16 @@ function extractTypeDecl(decl: TypeAliasDeclaration, extraDecls?: TypeDeclInfo[]
 
   // Numeric literal unions are numbers at runtime. Keeping the alias without
   // its numeric target would make conditions treat its values as objects.
-  if (isNumberType(type)) return { name, typeParams: tpField, kind: "alias", aliasOf: "number", aliasOfTy: { kind: "int" } };
+  if (isNumberType(type)) {
+    const rhs = decl.getTypeNode();
+    if (rhs && Node.isTypeReference(rhs) && rhs.getTypeArguments().length === 0) {
+      const rhsTy = extractTy(type, rhs, ctx);
+      if (rhsTy.kind === "user") {
+        return { name, typeParams: tpField, kind: "alias", aliasOf: rhsTy.name, aliasOfTy: rhsTy };
+      }
+    }
+    return { name, typeParams: tpField, kind: "alias", aliasOf: "number", aliasOfTy: { kind: "int" } };
+  }
 
   if (type.isUnion()) {
     const members = type.getUnionTypes();

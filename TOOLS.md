@@ -92,6 +92,8 @@ Each emitter dispatches on `(receiverTy, method)` to decide syntax. For example,
 
 `app` is reserved for receiver-less calls: user-defined functions, `Pure.fnName(...)`, `JSFloorDiv(a, b)`, `SetToSeq(s)`.
 
+When a conditional expression needs a method call in either arm, `let-branch` keeps each call next to the value it produces. Lean binds the result of a guarded `do` block. Dafny declares the variable and checks that both arms assign it before use. The [conditional call tests](tools/tests/conditional-calls.test.ts) check the nesting depth and number of calls in each arm.
+
 ## Callback Binding and Lowering
 
 | Stage | Responsibility |

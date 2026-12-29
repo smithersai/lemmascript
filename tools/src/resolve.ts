@@ -655,6 +655,11 @@ function expandAlias(ty: Ty, typeDecls: TypeDeclInfo[], seen: Set<string> = new 
       // Numeric enums must behave as numbers (not truthy user objects).
       if (decl.constEnumMembers) return { kind: "int" };
       const target = decl.aliasOfTy;
+      // Preserve the declared name through chains of numeric aliases. Expression
+      // resolution still follows the chain to select Nat or Int arithmetic.
+      if (target.kind === "user" && numericValueType(target, typeDecls, seen).kind !== "user") {
+        return ty;
+      }
       if (target.kind === "array" || target.kind === "map" || target.kind === "set" || target.kind === "optional" || target.kind === "nullish" || target.kind === "user") {
         return expandAlias(target, typeDecls, new Set([...seen, ty.name]));
       }
@@ -1433,7 +1438,15 @@ function resolveExprInner(e: RawExpr, ctx: Ctx): TExpr {
         ty = (isBigInt(left.ty) || isBigInt(right.ty)) ? { kind: "int", big: true } : { kind: "real" };
       }
       else if (["+", "-", "*", "%"].includes(e.op)) {
-        ty = (left.ty.kind === "real" || right.ty.kind === "real") ? { kind: "real" } : left.ty;
+        if (e.op === "+" && (left.ty.kind === "string" || right.ty.kind === "string")) {
+          ty = { kind: "string" };
+        } else if (left.ty.kind === "real" || right.ty.kind === "real") {
+          ty = { kind: "real" };
+        } else if (e.op === "-" || left.ty.kind === "int" || right.ty.kind === "int") {
+          ty = (isBigInt(left.ty) || isBigInt(right.ty)) ? { kind: "int", big: true } : { kind: "int" };
+        } else {
+          ty = left.ty;
+        }
       }
       return { kind: "binop", op: e.op, left, right, ty };
     }
@@ -2676,8 +2689,23 @@ function collectCallsExpr(e: RawExpr, fns: Set<string>, out: Set<string>): void 
       collectCallsExpr(e.fn, fns, out);
       for (const a of e.args) collectCallsExpr(a, fns, out);
       return;
-    case "binop": collectCallsExpr(e.left, fns, out); collectCallsExpr(e.right, fns, out); return;
-    case "unop": collectCallsExpr(e.expr, fns, out); return;
+    case "var": case "num": case "bigint": case "str": case "bool":
+    case "result": case "havoc": return;
+    case "binop": case "nullish":
+      collectCallsExpr(e.left, fns, out);
+      collectCallsExpr(e.right, fns, out);
+      return;
+    case "unop": case "nonNull": collectCallsExpr(e.expr, fns, out); return;
+    case "optChain":
+      collectCallsExpr(e.obj, fns, out);
+      for (const step of e.chain) {
+        if (step.kind === "index") collectCallsExpr(step.idx, fns, out);
+        if (step.kind === "call") for (const arg of step.args) collectCallsExpr(arg, fns, out);
+      }
+      return;
+    case "emptyCollection":
+      for (const elem of e.initElems ?? []) collectCallsExpr(elem, fns, out);
+      return;
     case "field": collectCallsExpr(e.obj, fns, out); return;
     case "index": collectCallsExpr(e.obj, fns, out); collectCallsExpr(e.idx, fns, out); return;
     case "record":
@@ -2701,6 +2729,7 @@ function collectCallsExpr(e: RawExpr, fns: Set<string>, out: Set<string>): void 
       collectCallsExpr(e.else, fns, out);
       return;
   }
+  e satisfies never;
 }
 
 function collectCallsStmts(stmts: RawStmt[], fns: Set<string>, out: Set<string>): void {
@@ -2914,7 +2943,10 @@ export function resolveModule(raw: RawModule): TModule {
     const params = ext.params.map(p => p.type ?? parseSpecType(p.tsType));
     const returnTy = ext.returnTy ?? parseSpecType(ext.returnType);
     externs.set(ext.qualified, { flat: ext.flat, params, returnTy, impure: ext.impure });
-    if (!ext.qualified.includes(".")) fnReturns.set(ext.qualified, returnTy);
+    if (!ext.qualified.includes(".")) {
+      fnReturns.set(ext.qualified, returnTy);
+      if (!fnParams.has(ext.qualified)) fnParams.set(ext.qualified, params);
+    }
   }
   // Second pass: resolve the lifted `requires`/`ensures` strings in each
   // extern's own param scope. `\result` is in scope under `ensures`.

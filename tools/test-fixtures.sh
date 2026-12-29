@@ -78,6 +78,7 @@ cp tools/fixtures/optional-enum-fields.ts "$fixture_dir/optional-enum-fields.ts"
 cp tools/fixtures/class-dependencies.ts "$fixture_dir/class-dependencies.ts"
 cp tools/fixtures/const-enum.ts "$fixture_dir/const-enum.ts"
 cp tools/fixtures/numeric-union-truthiness.ts "$fixture_dir/numeric-union-truthiness.ts"
+cp tools/fixtures/optional-fallback.ts "$fixture_dir/optional-fallback.ts"
 cp examples/conditionalCalls.ts "$fixture_dir/conditional-calls.ts"
 
 npx tsx tools/src/lsc.ts gen --backend=dafny "$fixture_dir/impure.ts"
@@ -121,6 +122,12 @@ done
 sed -e 's/=== 5$/=== (z !== 0 ? 5 : 6)/' -e 's/=== false$/=== (z === 0)/' \
   tools/fixtures/numeric-union-truthiness.ts > "$fixture_dir/numeric-union-truthiness-correct.ts"
 npx tsx tools/src/lsc.ts check --backend=dafny --time-limit=10 "$fixture_dir/numeric-union-truthiness-correct.ts"
+
+npx tsx tools/src/lsc.ts check --backend=dafny --time-limit=10 "$fixture_dir/optional-fallback.ts"
+sed '/x === 0 ==>/s/=== 0$/=== 1/' tools/fixtures/optional-fallback.ts > "$fixture_dir/optional-fallback-mutated.ts"
+expect_failure \
+  "Dafny accepted a nullish fallback for a present zero" \
+  npx tsx tools/src/lsc.ts check --backend=dafny --time-limit=10 "$fixture_dir/optional-fallback-mutated.ts"
 
 npx tsx tools/src/lsc.ts check --backend=dafny --time-limit=10 "$fixture_dir/conditional-calls.ts"
 sed 's/return enabled ? checkedIncrement(enabled, 0) : -1;/return enabled ? checkedIncrement(!enabled, 0) : -1;/' \

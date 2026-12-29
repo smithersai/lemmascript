@@ -34,7 +34,8 @@
  * binder counter) threads through the walk; no module-level state.
  */
 
-import type { TModule, TFunction, TStmt, TExpr } from "./typedir.js";
+import { isAlwaysTruthyTy } from "./typedecls.js";
+import type { TModule, TFunction, TStmt, TExpr, Ty } from "./typedir.js";
 import { isTerminatorKind } from "./typedir.js";
 import { builtinSpec } from "./builtins.js";
 import {
@@ -51,7 +52,7 @@ import { insertCheckedUnwraps } from "./checked-reads.js";
 
 function walkExpr(e: TExpr, ctx: CondCtx): TExpr {
   const r = recurseExpr(e, ctx);
-  return ruleNullishIndex(r) ?? ruleNullish(r, ctx) ?? ruleOptChainIndex(r) ?? ruleOptChain(r, ctx) ?? ruleImplOptional(r, ctx) ?? ruleImplArrayIsArray(r, ctx) ?? ruleConditionalArrayIsArray(r, ctx) ?? ruleConditionalAndArrayIsArray(r, ctx) ?? ruleConditionalAndOptional(r, ctx) ?? ruleConditionalOptionalSimple(r, ctx) ?? ruleConditionalInMap(r, ctx) ?? ruleConditionalOptionalTruthy(r, ctx) ?? r;
+  return ruleNullishIndex(r) ?? ruleNullish(r, ctx) ?? ruleValueOr(r, ctx) ?? ruleOptChainIndex(r) ?? ruleOptChain(r, ctx) ?? ruleImplOptional(r, ctx) ?? ruleImplArrayIsArray(r, ctx) ?? ruleConditionalArrayIsArray(r, ctx) ?? ruleConditionalAndArrayIsArray(r, ctx) ?? ruleConditionalAndOptional(r, ctx) ?? ruleConditionalOptionalSimple(r, ctx) ?? ruleConditionalInMap(r, ctx) ?? ruleConditionalOptionalTruthy(r, ctx) ?? r;
 }
 
 function recurseExpr(e: TExpr, ctx: CondCtx): TExpr {
@@ -372,15 +373,36 @@ function ruleNullish(e: TExpr, ctx: CondCtx): TExpr | null {
     if (e.left.ty.kind === "void" || e.left.ty.kind === "null") return e.right;
     return e.left;
   }
-  const innerTy = e.left.ty.inner;
+  return coalesce(e.left, e.left.ty.inner, e.right, e.ty, ctx);
+}
+
+function coalesce(scrutinee: TExpr, binderTy: Ty, noneBody: TExpr, ty: Ty, ctx: CondCtx): TExpr {
   const binder = freshOcBinder(ctx);
   return {
-    kind: "someMatch",
-    scrutinee: e.left, binder, binderTy: innerTy,
-    someBody: { kind: "var", name: binder, ty: innerTy },
-    noneBody: e.right,
-    ty: e.ty,
+    kind: "someMatch", scrutinee, binder, binderTy,
+    someBody: { kind: "var", name: binder, ty: binderTy }, noneBody, ty,
   };
+}
+
+/** Keep a truthy payload, then use the fallback once for both missing and falsy values.
+ *  The three-way Nullish representation has its own lowering in transform. */
+function ruleValueOr(e: TExpr, ctx: CondCtx): TExpr | null {
+  if (e.kind !== "binop" || e.op !== "||" || e.left.ty.kind !== "optional" ||
+      e.left.ty.fromNullish || e.ty.kind === "unknown" || e.ty.kind === "nullish") return null;
+  const inner = e.left.ty.inner;
+  let candidate = e.left;
+  if (!isAlwaysTruthyTy(inner, ctx.decls, ctx.classNames)) {
+    const binder = freshOcBinder(ctx);
+    const value: TExpr = { kind: "var", name: binder, ty: inner };
+    const none: TExpr = { kind: "var", name: "undefined", ty: { kind: "void" } };
+    const ty: Ty = { kind: "optional", inner };
+    candidate = {
+      kind: "someMatch", scrutinee: e.left, binder, binderTy: inner,
+      someBody: { kind: "conditional", cond: value, then: value, else: none, ty },
+      noneBody: none, ty,
+    };
+  }
+  return coalesce(candidate, inner, e.right, e.ty, ctx);
 }
 
 /** Driver (expression): `arr[i] ?? right` — in-bounds fact in nullish

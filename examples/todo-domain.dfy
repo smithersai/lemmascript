@@ -374,8 +374,8 @@ function getLists(m: Model): seq<ListId>
 function getTagName(m: Model, tagId: TagId): Option<string>
 {
   if (tagId in m.tags) then
-    var i_oc0_val := m.tags[tagId];
-    Option.Some(i_oc0_val.name)
+    var i_oc4_val := m.tags[tagId];
+    Option.Some(i_oc4_val.name)
   else
     Option.None
 }
@@ -632,7 +632,7 @@ method apply(m: Model, a: Action) returns (res: Result<Model, Err>)
         var i_t18 := ok(m);
         return i_t18;
       }
-      var lane := (if (a.listId in m.tasks) then (var i_value := m.tasks[a.listId]; i_value) else []);
+      var lane := (if (a.listId in m.tasks) then (var i_oc0_val := m.tasks[a.listId]; i_oc0_val) else []);
       var newTaskData := m.taskData;
       var i_tid_idx := 0;
       while i_tid_idx < |lane|
@@ -680,7 +680,7 @@ method apply(m: Model, a: Action) returns (res: Result<Model, Err>)
       }
       var id := m.nextTaskId;
       var task := Task(a.title, "", false, false, None, {}, {}, false, None, None);
-      var lane := (if (a.listId in m.tasks) then (var i_value := m.tasks[a.listId]; i_value) else []);
+      var lane := (if (a.listId in m.tasks) then (var i_oc1_val := m.tasks[a.listId]; i_oc1_val) else []);
       var newTasks := m.tasks;
       newTasks := newTasks[a.listId := (lane + [id])];
       var newTaskData := m.taskData;
@@ -761,7 +761,7 @@ method apply(m: Model, a: Action) returns (res: Result<Model, Err>)
         }
         var newTaskData := m.taskData;
         newTaskData := newTaskData[a.taskId := i_task_val.(deleted := false, deletedBy := None, deletedFromList := None)];
-        var lane := (if (targetList in m.tasks) then (var i_value := m.tasks[targetList]; i_value) else []);
+        var lane := (if (targetList in m.tasks) then (var i_oc2_val := m.tasks[targetList]; i_oc2_val) else []);
         var newTasks := m.tasks;
         newTasks := newTasks[targetList := (lane + [a.taskId])];
         var i_t47 := ok(m.(tasks := newTasks, taskData := newTaskData));
@@ -789,7 +789,7 @@ method apply(m: Model, a: Action) returns (res: Result<Model, Err>)
         }
         var i_t54 := removeTaskFromAllLists(m.tasks, a.taskId);
         var cleaned := i_t54;
-        var targetLane := (if (a.toList in cleaned) then (var i_value := cleaned[a.toList]; i_value) else []);
+        var targetLane := (if (a.toList in cleaned) then (var i_oc3_val := cleaned[a.toList]; i_oc3_val) else []);
         var i_t55 := posFromPlace(targetLane, a.taskPlace);
         var pos := i_t55;
         if (pos < 0) {

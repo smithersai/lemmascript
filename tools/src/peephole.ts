@@ -253,6 +253,7 @@ function rewriteChildrenExpr(e: Expr): Expr {
     case "toInt": return { ...e, expr: r(e.expr) };
     case "toReal": return { ...e, expr: r(e.expr) };
     case "checkedUnwrap": return { ...e, expr: r(e.expr) };
+    case "checkedToNat": return { ...e, expr: r(e.expr) };
     case "index": return { ...e, arr: r(e.arr), idx: r(e.idx) };
     case "stringIndex": return { ...e, str: r(e.str), idx: r(e.idx) };
     case "tupleLiteral": return { ...e, elems: e.elems.map(r) };
@@ -302,6 +303,8 @@ function rewriteChildrenStmt(s: Stmt): Stmt {
     case "let-bind": return { ...s, value: re(s.value) };
     case "return": return { ...s, value: re(s.value) };
     case "break": case "continue": return s;
+    case "let-branch": return { ...s, input: re(s.input),
+      then: rs(s.then), thenValue: re(s.thenValue), else: rs(s.else), elseValue: re(s.elseValue) };
     case "if": return { ...s, cond: re(s.cond), then: rs(s.then), else: rs(s.else) };
     case "match": {
       const scr = re(s.scrutinee);

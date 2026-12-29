@@ -87,7 +87,7 @@ This follows Lean's do-notation desugaring rules (Ullrich & de Moura, "'do' Unch
 
 **Monadic HOF variants:** When a lambda callback passed to a HOF calls a method, the transform selects the monadic variant of the HOF (e.g., `arr.mapM f` instead of `arr.map f`). The monadic HOF call is itself monadic — it gets `←` at the call site. The transform checks the transformed lambda body for `←` binds and selects the variant automatically.
 
-**Short-circuit note:** As in Lean's `←`, lifting from `&&`/`||` loses short-circuit semantics (both sides execute). This matches Lean's behavior.
+**Guarded calls.** A lifted call on the right of boolean `&&` or `||` runs only when the left operand selects it. When a conditional or option match returns a value and an arm needs a lifted call, Lean binds the result of a nested `do` block. Each arm returns its own value. Velvet checks the call’s preconditions under that arm’s guard. See [the conditional call proofs](examples/conditionalCalls.proof.lean).
 
 **Proof note:** [LemmaScript/ArrayM.lean](LemmaScript/ArrayM.lean) provides `@[spec]` rules for `mapM`, `filterM`, `allM`, and `anyM` with `Option` callbacks. These establish successful execution when each callback succeeds; the `mapM` rule also preserves array size. Stronger properties about the resulting elements may require additional lemmas.
 
@@ -228,6 +228,8 @@ Practical constraints for the current Velvet 2 backend.
 
 - All TS `number` variables default to `Int` in Lean.
 - Variables annotated `//@ type v nat` become `Nat`.
+- Subtraction can be negative even when both operands are natural numbers. The emitter casts both operands to `Int` before subtracting. In particular, an empty array has `(arr.size : Int) - 1 = -1`.
+- A signed expression passed to a `Nat` parameter in a pure definition or specification uses [`checkedToNat`](LemmaScript/Nat.lean). The caller must establish nonnegativity. A local `nat` annotation also constrains immutable bindings, including named aliases.
 - Mixing Int and Nat in comparisons is fine — Lean coerces `Nat` to `Int`.
 - Quantifier types must be consistent within a property: don't use `k : Int` in an invariant and `k : Nat` in the ensures for the same property.
 - `arr.size` is `Nat`. No explicit `↑` coercion needed.

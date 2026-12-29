@@ -90,7 +90,7 @@ git -C ../velvet checkout lemma2
 ```
 
 Use **`lemma2`**; the older `lemma` branch targets the previous Velvet version.
-The workspace pins Lean in `lean-toolchain` (currently 4.34.0), and Lake manages
+The workspace pins Lean in `lean-toolchain` (currently 4.35.0), and Lake manages
 Mathlib and the other Lean dependencies. A Loom checkout and external Z3/cvc5
 binaries are not required. See the [Lean backend specification](/spec-lean/)
 for project configuration and proof files.

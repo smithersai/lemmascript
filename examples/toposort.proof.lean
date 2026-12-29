@@ -226,11 +226,11 @@ theorem adj_invariant_preserved
     have hkd' : dep = k := eq_of_beq hkd
     subst hkd'
     rcases hv' with h | h
-    · exact hold dep hdep v (Array.contains_iff.mpr h)
+    · exact hold dep hdep v (Array.contains_iff_mem.mpr h)
     · subst h; exact hid
   · simp [hkd] at hv'
     have hk' : adjacency.contains k = true := by simp [hkd] at hk; exact hk
-    exact hold k hk' v (Array.contains_iff.mpr hv')
+    exact hold k hk' v (Array.contains_iff_mem.mpr hv')
 
 section TopoProof
 set_option hygiene false in

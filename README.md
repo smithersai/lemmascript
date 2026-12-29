@@ -48,7 +48,7 @@ git -C ../velvet fetch origin
 git -C ../velvet checkout --detach "$(cat velvet-revision)"
 ```
 
-Update `velvet-revision` and `lean-toolchain` together. The tip of `lemma2` may already target a newer Lean version. The current Lean version is 4.34.0. Lake resolves the Mathlib dependency. Velvet 2 does not require a Loom checkout or external Z3/cvc5 binaries. See [SPEC_LEAN.md](SPEC_LEAN.md) for the project layout and proof workflow.
+Update `velvet-revision` and `lean-toolchain` together. The tip of `lemma2` may already target a newer Lean version. The current Lean version is 4.35.0. Lake resolves the Mathlib dependency. Velvet 2 does not require a Loom checkout or external Z3/cvc5 binaries. See [SPEC_LEAN.md](SPEC_LEAN.md) for the project layout and proof workflow.
 
 ## Checking file options
 

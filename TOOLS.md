@@ -175,7 +175,7 @@ TS source (.ts)
 - `lsc check --backend=lean foo.ts` — gen + `lake build`
 
 The Lean workspace uses Velvet 2 from the sibling `../velvet` checkout on the
-`lemma2` branch and the version in `lean-toolchain`. See [setup](README.md#setup).
+`lemma2` revision in `velvet-revision` and the compiler in `lean-toolchain`. See [setup](README.md#setup).
 
 ## Dafny Backend
 

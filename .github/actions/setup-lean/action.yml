@@ -28,8 +28,21 @@ runs:
         LAKE_PACKAGE_DIRECTORY: ${{ inputs.lake-package-directory }}
       run: |
         dependency_root="$(cd "$LAKE_PACKAGE_DIRECTORY/.." && pwd)"
-        if [ ! -d "$dependency_root/velvet" ]; then
-          git clone https://github.com/namin/velvet.git -b lemma2 "$dependency_root/velvet"
+        velvet="$dependency_root/velvet"
+        pin="$LAKE_PACKAGE_DIRECTORY/velvet-revision"
+        if [ ! -d "$velvet" ]; then
+          git clone --branch lemma2 https://github.com/namin/velvet.git "$velvet"
+          if [ -f "$pin" ]; then
+            git -C "$velvet" checkout --detach "$(cat "$pin")"
+          fi
+        fi
+        # Case studies select their own Lean release. Only enforce a package's own pin.
+        if [ -f "$pin" ]; then
+          if [ "$(git -C "$velvet" rev-parse HEAD)" != "$(cat "$pin")" ]; then
+            echo "The existing Velvet checkout differs from $pin. See the Lean setup in README.md." >&2
+            exit 1
+          fi
+          diff -u "$LAKE_PACKAGE_DIRECTORY/lean-toolchain" "$velvet/lean-toolchain"
         fi
 
     - uses: leanprover/lean-action@v1

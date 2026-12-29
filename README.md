@@ -33,21 +33,22 @@ git clone https://github.com/midspiral/LemmaScript.git
 cd LemmaScript && npm install && npm run build
 ```
 
-**Lean backend:** from the LemmaScript source checkout, clone Velvet 2 as a sibling on the **`lemma2` branch**:
+**Lean backend:** from the LemmaScript source checkout, clone Velvet 2 as a sibling and select the `lemma2` revision tested with this Lean toolchain.
 
 ```sh
 git clone --branch lemma2 https://github.com/namin/velvet.git ../velvet
+git -C ../velvet checkout --detach "$(cat velvet-revision)"
 lake build
 ```
 
-For an existing Velvet checkout, select the branch with:
+For an existing checkout, save local changes first. Then select the pinned revision from the LemmaScript directory.
 
 ```sh
 git -C ../velvet fetch origin
-git -C ../velvet checkout lemma2
+git -C ../velvet checkout --detach "$(cat velvet-revision)"
 ```
 
-The `lemma` branch is for the previous Velvet version. Use the Lean version pinned in `lean-toolchain` (currently 4.34.0); Lake resolves the Mathlib dependency. Velvet 2 does not require a Loom checkout or external Z3/cvc5 binaries. See [SPEC_LEAN.md](SPEC_LEAN.md) for the project layout and proof workflow.
+Update `velvet-revision` and `lean-toolchain` together. The tip of `lemma2` may already target a newer Lean version. The current Lean version is 4.34.0. Lake resolves the Mathlib dependency. Velvet 2 does not require a Loom checkout or external Z3/cvc5 binaries. See [SPEC_LEAN.md](SPEC_LEAN.md) for the project layout and proof workflow.
 
 ## Checking file options
 

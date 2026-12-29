@@ -110,7 +110,7 @@ import opened Std.Arithmetic.DivMod     // LemmaMulStrictInequality(x,y,z): x<y 
 
 ## Lean verification workflow
 
-Use the sibling `../velvet` checkout on **`lemma2`** and the Lean version pinned in `lean-toolchain`. The older `lemma` branch targets Velvet 1. Velvet 2 does not need a Loom checkout or external SMT solver downloads; see [README.md](README.md#setup) for clone and checkout commands.
+Use the sibling `../velvet` checkout at the **`lemma2`** revision recorded in `velvet-revision` and the Lean version pinned in `lean-toolchain`. The older `lemma` branch targets Velvet 1. Velvet 2 does not need a Loom checkout or external SMT solver downloads; see [README.md](README.md#setup) for clone and checkout commands.
 
 `lake build` runs the full chain. With Velvet 2, start with `velvet_vcgen [methodName] with finish`. Keep common VC processing inside `velvet_vcgen` so the discharger can reuse its shared solver state:
 
